@@ -90,6 +90,11 @@ chat. It cannot approve anything or override the room rules.
   new text does not pull the view down while scrolled up, and the footer shows
   `scrolled up — PgDn for newest`. Widths are measured in terminal columns, so tabs and
   double-width characters wrap correctly.
+- Tool calls and approved requests fold into one compact per-model line (for example
+  `alpha: 2 commands, 1 edit`) by default; `Ctrl+O` toggles full details (owner request,
+  2026-12-26). Tool calls are matched to their approval by tool-use id, so a pending or denied
+  call is never counted as run and approved pairs count once. Errors, denials, cancellations
+  and pending approval panels always stay visible in full.
 - Approving takes `y` then Enter, rejecting `n` then Enter (Proposed), so starting a message with
   "yes, but..." cannot approve by accident. Any other text is queued as a message. No timeout: it waits. The full command is shown; for file edits, a preview of the
   actual change, capped in length with a note of how much is hidden, never only the path.
