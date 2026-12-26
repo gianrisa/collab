@@ -28,6 +28,15 @@ function emit(obj) {
 function emitInit() {
   emit({ type: 'system', subtype: 'init', session_id: sessionId, cwd: process.cwd(), model: 'fake-model' });
 }
+function replayUser(msg) {
+  emit({
+    type: 'user',
+    uuid: msg.uuid,
+    session_id: sessionId,
+    parent_tool_use_id: null,
+    message: msg.message,
+  });
+}
 function assistant(text) {
   emit({
     type: 'assistant',
@@ -67,6 +76,37 @@ function finishSuccess(text, streamed = true) {
 function handleUser(msg) {
   turn += 1;
   log('turn', { turn, text: msg.message?.content?.[0]?.text });
+
+  if (scenario === 'background-race' && turn === 2) {
+    // The prompt is written before the background turn announces itself: the
+    // leftover background turn emits text, an approval request and a result
+    // BEFORE Claude replays our user message.
+    emitDeltas('background update');
+    assistant('background update');
+    emit({
+      type: 'control_request',
+      request_id: 'req-bg',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'Bash',
+        display_name: 'Bash',
+        input: { command: 'echo bg' },
+        tool_use_id: 'call_bg',
+      },
+    });
+    resultSuccess('background update');
+    replayUser(msg);
+    finishSuccess('second answer\n[AGREE]');
+    return;
+  }
+
+  replayUser(msg);
+
+  if (scenario === 'background-race') {
+    emitInit();
+    finishSuccess('first answer\n[AGREE]');
+    return;
+  }
 
   if (scenario === 'basic') {
     emitInit();

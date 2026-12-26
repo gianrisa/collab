@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
 import type {
   AgentEvent,
@@ -27,6 +28,10 @@ interface CurrentTurn {
   resolve: (outcome: TurnOutcome) => void;
   interrupted: boolean;
   textEmitted: boolean;
+  /** UUID sent with our user message; Claude replays it before answering this turn. */
+  uuid: string;
+  /** True once the CLI has echoed our message back (--replay-user-messages). */
+  acknowledged: boolean;
 }
 
 const CLAUDE_ARGS = [
@@ -41,6 +46,7 @@ const CLAUDE_ARGS = [
   'manual',
   '--permission-prompt-tool',
   'stdio',
+  '--replay-user-messages',
 ];
 
 export class ClaudeCodeConnector implements Connector {
@@ -64,6 +70,8 @@ export class ClaudeCodeConnector implements Connector {
   private unsolicitedActive = false;
   private unsolicitedWaiters: (() => void)[] = [];
   private preTurnInterrupted = false;
+  /** UUIDs we sent with user messages, to recognize their replay echoes. */
+  private knownUuids = new Set<string>();
 
   constructor(model: ModelConfig, cwd: string) {
     this.model = model;
@@ -236,6 +244,7 @@ export class ClaudeCodeConnector implements Connector {
           this.markUnsolicited();
           return;
         }
+        if (!this.currentTurn.acknowledged) return;
         const ev = msg.event;
         if (ev?.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && typeof ev.delta.text === 'string') {
           this.streamedSinceAssistant = true;
@@ -250,6 +259,7 @@ export class ClaudeCodeConnector implements Connector {
           this.streamedSinceAssistant = false;
           return;
         }
+        if (!this.currentTurn.acknowledged) return;
         const content = msg.message?.content;
         if (Array.isArray(content) && this.currentTurn) {
           for (const block of content) {
@@ -272,10 +282,19 @@ export class ClaudeCodeConnector implements Connector {
       }
       case 'user': {
         if (typeof msg.session_id === 'string') this.sessionId = msg.session_id;
+        // --replay-user-messages echoes our own message back, carrying the
+        // uuid we sent, just before Claude answers it.
+        if (typeof msg.uuid === 'string' && this.knownUuids.has(msg.uuid)) {
+          if (this.currentTurn && this.currentTurn.uuid === msg.uuid) {
+            this.currentTurn.acknowledged = true;
+          }
+          return;
+        }
         if (!this.currentTurn) {
           this.markUnsolicited();
           return;
         }
+        if (!this.currentTurn.acknowledged) return;
         const content = msg.message?.content;
         if (Array.isArray(content) && this.currentTurn) {
           for (const block of content) {
@@ -307,6 +326,11 @@ export class ClaudeCodeConnector implements Connector {
           this.finishUnsolicited();
           return;
         }
+        if (!turn.acknowledged) {
+          // A background turn's result that arrived after our prompt was
+          // written but before Claude replayed our message: ignore it.
+          return;
+        }
         const wasRestart = this.restartingTurn;
         if (turn.interrupted) {
           this.finishTurn({ reason: 'interrupted' });
@@ -335,8 +359,9 @@ export class ClaudeCodeConnector implements Connector {
   private onControlRequest(msg: any): void {
     const requestId = String(msg.request_id ?? '');
     const req = msg.request ?? {};
-    if (!this.currentTurn) {
-      // Approvals/questions from a turn the CLI started on its own cannot be
+    if (!this.currentTurn || !this.currentTurn.acknowledged) {
+      // Approvals/questions from a turn the CLI started on its own (or from a
+      // background turn that finished just as our message went out) cannot be
       // shown in the room; deny them so that turn can finish instead of
       // blocking the next request.
       if (requestId) {
@@ -420,10 +445,24 @@ export class ClaudeCodeConnector implements Connector {
     this.restartingTurn = restart;
     this.streamedSinceAssistant = false;
     this.seenToolIds.clear();
+    const uuid = randomUUID();
+    this.knownUuids.add(uuid);
+    if (this.knownUuids.size > 100) {
+      const oldest = this.knownUuids.values().next().value;
+      if (oldest !== undefined) this.knownUuids.delete(oldest);
+    }
     const outcome = await new Promise<TurnOutcome>((resolve) => {
-      this.currentTurn = { emit, resolve, interrupted: false, textEmitted: false };
+      this.currentTurn = {
+        emit,
+        resolve,
+        interrupted: false,
+        textEmitted: false,
+        uuid,
+        acknowledged: false,
+      };
       const ok = this.write({
         type: 'user',
+        uuid,
         message: { role: 'user', content: [{ type: 'text', text: request.prompt }] },
         parent_tool_use_id: null,
         session_id: this.sessionId ?? '',
@@ -551,6 +590,7 @@ export class ClaudeCodeConnector implements Connector {
     this.generation++;
     this.finishUnsolicited();
     this.preTurnInterrupted = false;
+    this.knownUuids.clear();
     if (this.currentTurn) {
       const turn = this.currentTurn;
       this.currentTurn = null;

@@ -142,11 +142,14 @@ turn finished, error.
   Agent questions arrive as a `can_use_tool` request for `AskUserQuestion`; reply with `allow` and
   `updatedInput` = the original input plus `answers: { "<question text>": "<label or free text>" }`
   (tested on both). Allow rules in the user's own Claude settings would skip the prompt; none are set
-  in either profile's `settings.json` today. If the CLI starts a turn by itself (for example
-  when a background command finishes), its output and result are drained before the next
-  owner prompt is sent, and any approval or question it asks between turns is denied rather
-  than left unanswered. A failing stdin write (an agent that exits immediately) is reported
-  as a turn error instead of crashing the room.
+  in either profile's `settings.json` today. The connector starts Claude with
+  `--replay-user-messages` and sends a unique `uuid` with each user message. If the CLI starts a
+  turn by itself (for example when a background command finishes), its output and result are
+  drained before the next owner prompt is sent; if a background turn still slips in after the
+  prompt is written, everything before Claude's replay echo of that `uuid` is ignored, and an
+  approval or question asked in that window is denied rather than left unanswered. A failing
+  stdin write (an agent that exits immediately) is reported as a turn error instead of
+  crashing the room.
 - **dsh:** `dsh --profile sdk`, line-delimited JSON-RPC, as in `~/.local/bin/dsh-tui`. A turn with a
   shell command worked. It has **no interrupt method**: Esc stops its process, then restarts it and
   uses `session/resume` (tested: context survives a stop in the middle of a command). Its default permissions ran `touch` in

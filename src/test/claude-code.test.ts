@@ -99,6 +99,7 @@ test('claude-code: long-lived process handles two turns with recorded stream-jso
       'manual',
       '--permission-prompt-tool',
       'stdio',
+      '--replay-user-messages',
     ]);
     const turns = log.filter((l) => l.event === 'turn');
     assert.equal(turns.length, 2);
@@ -418,5 +419,48 @@ test('claude-code: a background turn between requests does not shift the next re
     const turns = readLog().filter((l) => l.event === 'turn');
     assert.equal(turns.length, 2);
     assert.equal(turns[1].text, 'second');
+  });
+});
+
+test('claude-code: a prompt written just before a background turn announces itself still gets its own reply', async () => {
+  await withScenario('background-race', async ({ events, readLog }) => {
+    const connector = new ClaudeCodeConnector(config(), '/tmp');
+    await connector.start();
+    const first = await connector.sendTurn(req('first'), (ev) => events.push(ev));
+    assert.equal(first.reason, 'completed');
+    // No background activity has been seen yet; sendTurn writes the prompt
+    // immediately and the fake emits the background turn before replaying it.
+    const second = await connector.sendTurn(req('second'), (ev) => events.push(ev));
+    assert.equal(second.reason, 'completed');
+    await waitFor(() =>
+      readLog().some(
+        (l) =>
+          l.event === 'stdin' &&
+          l.msg?.type === 'control_response' &&
+          l.msg?.response?.request_id === 'req-bg',
+      ),
+    );
+    await connector.stop();
+
+    const text = events
+      .filter((e) => e.type === 'text_delta')
+      .map((e) => (e as any).text)
+      .join('');
+    assert.equal(text, 'first answer\n[AGREE]second answer\n[AGREE]');
+    assert.ok(!text.includes('background update'));
+
+    const log = readLog();
+    const sent = log.filter((l) => l.event === 'stdin' && l.msg?.type === 'user');
+    assert.equal(sent.length, 2);
+    assert.equal(typeof sent[0].msg.uuid, 'string');
+    assert.notEqual(sent[0].msg.uuid, sent[1].msg.uuid);
+    const denial = log.find(
+      (l) =>
+        l.event === 'stdin' &&
+        l.msg?.type === 'control_response' &&
+        l.msg?.response?.request_id === 'req-bg',
+    );
+    assert.ok(denial, 'background approval before the replay must be answered');
+    assert.equal(denial!.msg.response.response.behavior, 'deny');
   });
 });
