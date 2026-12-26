@@ -1,0 +1,73 @@
+Latest changes in collab
+========================
+
+Summary of commits since the initial commit (all dated 2026-12-26), newest first.
+
+1. 384b7c5 - Document Ctrl+O folding in the design spec
+   - Added a note to docs/superpowers/specs/2026-12-26-collab-design.md
+     describing the Ctrl+O tool-detail toggle.
+
+2. 9ce8ada - Merge branch 'auto-edits' into main
+   - Merged the auto-edits feature into main.
+
+3. 2640a9a - Add /auto edits to approve project file edits but still ask for the rest
+   - New /auto edits mode: file edits inside the project folder are approved
+     automatically; everything else still asks.
+   - Still asks for: commands, files outside the project, symlinks leaving the
+     project, hard links, and sensitive paths such as .git, .github, .claude,
+     .vscode, .husky, .idea, .mcp.json and .envrc.
+   - Refused when the project is the home folder or any folder containing it.
+   - New src/auto-edits.ts plus tests; updated discussion, types, UI, README
+     and design spec.
+
+4. f7b70b1 - Add Ctrl+O to show or hide tool details and fold actions per model
+   - Tool calls and approved requests are shown as compact per-model counts by
+     default; Ctrl+O toggles full details.
+   - Linked tool calls and approvals are paired by tool-use id, so pending or
+     denied actions are never counted as run.
+   - Touches App.tsx, connectors (claude-code, dsh), discussion, types, tests
+     and README.
+
+5. 24b74c0 - Correlate Claude turns with --replay-user-messages and uuids
+   - Each user message carries a unique uuid; stream events, assistant output
+     and results are ignored, and approval requests are denied, until Claude
+     replays that uuid.
+   - Prevents a background turn finishing as a prompt is written from answering
+     the next message or shifting later replies.
+   - Updated claude-code connector, tests and fake-claude fixture.
+
+6. 9014e77 - Fix v1 review must-fix items and add scrolling keys
+   - Handle agent stdin EPIPE so an agent exiting on start no longer crashes
+     the room (claude-code and dsh).
+   - Approval panel capped to the screen, scrollable with pinned y/n prompt and
+     hidden-line indicator; measures terminal width for tabs/CJK; shows
+     dangerouslyDisableSandbox, run_in_background, notebook edit_mode and full
+     MCP tool input.
+   - Drain unsolicited Claude turns before sending the next prompt and
+     auto-deny approvals asked between turns.
+   - First run works without a private wrapper: claude on by default, dsh and
+     qwen off with no API key; package.json is publishable.
+   - Arrow keys scroll chat three lines, PgUp/PgDn scroll (chat or long
+     approval), and a scrolled-up hint points back to newest text.
+
+7. f6389ee - Run slash commands while an approval is pending
+   - /auto on now approves the waiting request instead of being queued as chat
+     text; other slash commands work the same way while approval is pending.
+
+8. e803a70 - Add /auto on|off to approve tool requests automatically
+   - Off by default. While on, chat shows a warning and marks actions
+     (auto-approved); status bar shows AUTO-APPROVE ON.
+   - Agent questions are never auto-answered; /new turns auto-approval off.
+
+Push status
+-----------
+Items 1-4 (384b7c5, 9ce8ada, 2640a9a, f7b70b1) exist only in local main.
+Items 5-8 (24b74c0, 9014e77, f6389ee, e803a70) are already on origin/main.
+
+Overall feature highlights
+--------------------------
+- Auto-approval: /auto on|off and the narrower /auto edits mode.
+- Ctrl+O folds tool details into compact per-model action counts.
+- Reliable Claude turn correlation via --replay-user-messages and uuids.
+- Approval panel scrolling and chat scrolling keys (arrows, PgUp/PgDn).
+- Hardening: stdin EPIPE handling, unsolicited turn draining, first-run defaults.
