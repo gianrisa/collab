@@ -5,6 +5,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { loadConfig } from './config.js';
 import { DiscussionEngine } from './discussion.js';
+import { formatDoctorReport, formatInitResult, initConfigStore, runDoctor } from './setup.js';
 import { App } from './ui/App.js';
 
 const VERSION = '0.1.0';
@@ -13,6 +14,8 @@ function usage(): string {
   return `collab ${VERSION} — one terminal chat room for the owner and every model
 
 Usage: collab [--help] [--version]
+       collab init [--force] [--config <path>]
+       collab doctor [--config <path>]
 
 Runs in the current folder; that folder becomes every agent's working folder.
 Config: ~/.config/collab/config.json (created with defaults on first run).
@@ -28,6 +31,54 @@ Keys:
   Ctrl+C twice    quit and stop agents collab started
 
 Commands: /help /models /status /on <name> /off <name> /limit <n> /continue /auto on|edits|off /tell /stop helper /new /quit`;
+}
+
+function parseSetupArgs(
+  args: string[],
+  allowedFlags: string[],
+): { flags: Set<string>; configPath?: string; error?: string } {
+  const flags = new Set<string>();
+  let configPath: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--config') {
+      const value = args[i + 1];
+      if (!value || value.startsWith('--')) return { flags, error: '--config needs a path' };
+      configPath = value;
+      i++;
+      continue;
+    }
+    if (!allowedFlags.includes(arg)) return { flags, error: `unknown option: ${arg}` };
+    flags.add(arg);
+  }
+  return { flags, configPath };
+}
+
+function runInitCli(args: string[]): number {
+  const parsed = parseSetupArgs(args, ['--force']);
+  if (parsed.error) {
+    console.error(`collab init: ${parsed.error}`);
+    console.error('Usage: collab init [--force] [--config <path>]');
+    return 2;
+  }
+  const result = initConfigStore({
+    force: parsed.flags.has('--force'),
+    ...(parsed.configPath ? { configPath: parsed.configPath } : {}),
+  });
+  console.log(formatInitResult(result).join('\n'));
+  return result.alreadyExists || result.wrote ? 0 : 1;
+}
+
+function runDoctorCli(args: string[]): number {
+  const parsed = parseSetupArgs(args, []);
+  if (parsed.error) {
+    console.error(`collab doctor: ${parsed.error}`);
+    console.error('Usage: collab doctor [--config <path>]');
+    return 2;
+  }
+  const report = runDoctor(parsed.configPath ? { configPath: parsed.configPath } : {});
+  console.log(formatDoctorReport(report));
+  return report.ok ? 0 : 1;
 }
 
 function restoreTerminal(): void {
@@ -55,10 +106,20 @@ async function main(): Promise<void> {
     console.log(VERSION);
     return;
   }
+  if (argv[0] === 'doctor') {
+    const code = runDoctorCli(argv.slice(1));
+    if (code) process.exit(code);
+    return;
+  }
   const major = Number(process.versions.node.split('.')[0]);
   if (Number.isFinite(major) && major < 22) {
     console.error(`collab requires Node 22 or newer (running ${process.version}).`);
     process.exit(1);
+  }
+  if (argv[0] === 'init') {
+    const code = runInitCli(argv.slice(1));
+    if (code) process.exit(code);
+    return;
   }
 
   let loaded;

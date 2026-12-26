@@ -25,11 +25,25 @@ to keep the chat readable; errors, denials and pending requests always stay in f
 npm install
 npm run build
 npm link            # optional: puts the `collab` command on your PATH
+collab init         # optional: detect installed agent CLIs and write a config
+collab doctor       # check Node, config, models and agent executables
 collab              # or: npm start
 ```
 
 Run it in the folder you want the models to work in — the current directory becomes every
 agent's working folder.
+
+`collab init` looks for supported agents in `PATH` (`claude`, `claude-deepseek`, `dsh`, and
+`ollama` for the OpenAI-compatible example) and writes an owner-only config with the detected
+ones; it never overwrites an existing config unless you add `--force`, and you can pass
+`--config <path>`. With `--force`, the old config is copied first to `config.json.bak` (or a
+numbered `config.json.bak.N` if that exists) and the backup path is printed; if the backup
+fails, the config is left untouched. Folders that `init` creates are private (`700`); it never
+changes the permissions of an existing folder except collab's own config folder. `dsh` and
+Ollama stay disabled by default (`dsh` has no approval prompts).
+`collab doctor` checks the Node version, config validity, whether each enabled model's command
+or API key is available, and lists installed agents (including ones whose connector is not
+supported yet). Both accept `--config <path>`.
 
 Other scripts:
 
