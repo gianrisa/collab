@@ -4,7 +4,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DiscussionEngine } from '../discussion.js';
-import type { AssistantEntry, ErrorEntry, InfoEntry, RoomState } from '../types.js';
+import type {
+  AssistantEntry,
+  Connector,
+  ErrorEntry,
+  InfoEntry,
+  ModelConfig,
+  ModelKind,
+  RoomState,
+} from '../types.js';
 import {
   FakeConnector,
   modelConfig,
@@ -23,13 +31,20 @@ function makeEngine(
     onQuit?: () => void;
     cwd?: string;
     clock?: () => number;
+    helper?: string;
+    types?: Record<string, ModelKind>;
+    createHelperConnector?: (model: ModelConfig, cwd: string) => Connector;
   } = {},
 ): DiscussionEngine {
   const config = {
     turnLimit: options.turnLimit ?? 6,
     models: connectors.map((c) =>
-      modelConfig(c.name, { enabled: options.enabled?.[c.name] ?? true }),
+      modelConfig(c.name, {
+        enabled: options.enabled?.[c.name] ?? true,
+        ...(options.types?.[c.name] ? { type: options.types[c.name] } : {}),
+      }),
     ),
+    ...(options.helper ? { helper: options.helper } : {}),
   };
   const map = new Map(connectors.map((c) => [c.name, c]));
   return new DiscussionEngine({
@@ -39,6 +54,7 @@ function makeEngine(
     store: null,
     onQuit: options.onQuit,
     clock: options.clock,
+    createHelperConnector: options.createHelperConnector,
     createConnector: () => {
       throw new Error('unexpected real connector');
     },
@@ -608,7 +624,7 @@ test('/status reports the idle state without using a model', async () => {
   assert.match(text, /discussion: none/);
   assert.match(text, /last action: none/);
   assert.match(text, /waiting: nothing/);
-  assert.match(text, /helper: none/);
+  assert.match(text, /helper: a \(idle\)/);
   assert.equal(a.calls.length, 0);
 });
 
@@ -1607,8 +1623,7 @@ test('a y/n or answer bound to a different or newly appeared request is not used
   );
 
   // Other text typed during an approval is still allowed, and commands still run.
-  await engine.submit('why does it need this?', firstId);
-  assert.deepEqual(engine.getState().queued, ['why does it need this?']);
+  assert.equal(engine.rejectStaleRequest('why does it need this?', firstId), false);
   await engine.submit('/limit 9', firstId);
   assert.equal(engine.getState().limit, 9);
 
@@ -1621,7 +1636,7 @@ test('a y/n or answer bound to a different or newly appeared request is not used
     ),
   );
   await engine.submit('y', secondId);
-  assert.deepEqual(engine.getState().queued, ['why does it need this?']);
+  assert.deepEqual(engine.getState().queued, []);
 
   // Question answers are tied the same way.
   addQuestion(engine, 'main', 'a', a, 'q1', 'first question?');
@@ -1820,4 +1835,933 @@ test('an answer is bound to the question number, not only the request id', async
   assert.equal(a.questions[0].answers.length, 2);
   assert.equal(a.questions[0].answers[0].selected[0], 'A');
   assert.equal(a.questions[0].answers[1].selected[0], 'D');
+});
+
+test('plain text during a main discussion goes to a separate helper session; @all and idle text stay with the room', async () => {
+  let releaseMain!: () => void;
+  const mainTurn: TurnHandler = ({ emit, resolve }) => {
+    emit({ type: 'text_delta', text: 'main working' });
+    releaseMain = () => {
+      emit({ type: 'text_delta', text: '\nmain done\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('a', [
+    mainTurn,
+    reply('after join\n[AGREE]'),
+    reply('idle reply\n[AGREE]'),
+  ]);
+  const helperConn = new FakeConnector('helper', [reply('helper answer'), reply('helper solo')]);
+  let factoryCalls = 0;
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: (model) => {
+      factoryCalls += 1;
+      assert.equal(model.name, 'a');
+      return helperConn;
+    },
+  });
+
+  const run = engine.submit('start main');
+  await waitFor(() => !!releaseMain, 'main turn did not start');
+  await engine.submit('how far are you?');
+  await waitFor(() => helperConn.calls.length === 1 && engine.getState().helper.status === 'idle');
+  let state = engine.getState();
+  assert.equal(factoryCalls, 1);
+  assert.equal(helperConn.startCalls, 1);
+  assert.equal(a.calls.length, 1);
+  assert.ok(
+    state.entries.some(
+      (e) => e.kind === 'user' && e.text === 'how far are you?' && e.to === 'helper',
+    ),
+  );
+  assert.ok(
+    state.entries.some(
+      (e) => e.kind === 'assistant' && e.model === 'helper' && e.text === 'helper answer',
+    ),
+  );
+  assert.match(helperConn.calls[0].prompt, /You are "helper"/);
+  assert.match(helperConn.calls[0].prompt, /\[owner → helper\]: how far are you\?/);
+  assert.match(helperConn.calls[0].prompt, /\[owner \(room\)\]: start main/);
+  assert.match(helperConn.calls[0].prompt, /background from the main discussion/);
+  assert.match(helperConn.calls[0].prompt, /Room status for context:/);
+  assert.match(helperConn.calls[0].prompt, /Files changed by the main models: none known/);
+  assert.equal(state.busy, true, 'the main discussion keeps running while the helper answers');
+
+  // @all joins the main discussion instead of going to the helper.
+  await engine.submit('@all keep going');
+  assert.deepEqual(engine.getState().queued, ['@all keep going']);
+  assert.equal(helperConn.calls.length, 1);
+  releaseMain();
+  await run;
+  state = engine.getState();
+  assert.equal(state.busy, false);
+  assert.match(a.calls[1].prompt, /\[owner\]: @all keep going/);
+  assert.ok(!a.calls[1].prompt.includes('how far are you?'));
+  assert.ok(!a.calls[1].prompt.includes('helper answer'));
+
+  // With the main discussion idle, plain text goes to the room, not the helper.
+  await engine.submit('plain idle');
+  assert.equal(helperConn.calls.length, 1);
+  assert.equal(a.calls.length, 3);
+  assert.match(a.calls[2].prompt, /\[owner\]: plain idle/);
+
+  // @helper goes to the helper even when the main discussion is idle.
+  await engine.submit('@helper solo task');
+  await waitFor(() => helperConn.calls.length === 2 && engine.getState().helper.status === 'idle');
+  assert.equal(a.calls.length, 3);
+  assert.ok(
+    engine
+      .getState()
+      .entries.some((e) => e.kind === 'user' && e.text === 'solo task' && e.to === 'helper'),
+  );
+  assert.match(helperConn.calls[1].prompt, /\[owner → helper\]: solo task/);
+  assert.ok(
+    engine
+      .getState()
+      .entries.some((e) => e.kind === 'assistant' && e.model === 'helper' && e.text === 'helper solo'),
+  );
+});
+
+test('the helper runs one task at a time, queues more, and overlaps a main turn without mixing state', async () => {
+  let releaseMain!: () => void;
+  let releaseHelper!: () => void;
+  const mainTurn: TurnHandler = ({ emit, resolve }) => {
+    emit({ type: 'text_delta', text: 'MAIN' });
+    releaseMain = () => {
+      emit({ type: 'text_delta', text: ' done\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const helperTurn: TurnHandler = ({ emit, resolve }) => {
+    emit({ type: 'text_delta', text: 'HELPER1' });
+    releaseHelper = () => {
+      emit({ type: 'text_delta', text: ' done' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('a', [mainTurn]);
+  const helperConn = new FakeConnector('helper', [helperTurn, reply('second handled')]);
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  const run = engine.submit('start');
+  await waitFor(() => !!releaseMain, 'main turn did not start');
+  await engine.submit('first helper task');
+  await waitFor(() => helperConn.calls.length === 1 && !!releaseHelper, 'helper turn did not start');
+  let state = engine.getState();
+  assert.equal(state.streaming?.text, 'MAIN');
+  assert.equal(state.helper.streaming, 'HELPER1');
+  assert.equal(state.helper.status, 'speaking');
+
+  await engine.submit('second helper task');
+  state = engine.getState();
+  assert.equal(state.helper.queued, 1);
+  assert.equal(helperConn.calls.length, 1, 'one helper task at a time');
+
+  releaseHelper();
+  await waitFor(() => helperConn.calls.length === 2);
+  await waitFor(() => engine.getState().helper.status === 'idle' && engine.getState().helper.queued === 0);
+  state = engine.getState();
+  assert.equal(state.streaming?.text, 'MAIN', 'main streaming was not touched by the helper');
+  assert.ok(
+    state.entries.some(
+      (e) => e.kind === 'assistant' && e.model === 'helper' && e.text === 'HELPER1 done',
+    ),
+  );
+  assert.ok(
+    state.entries.some(
+      (e) => e.kind === 'assistant' && e.model === 'helper' && e.text === 'second handled',
+    ),
+  );
+  assert.match(helperConn.calls[1].prompt, /\[owner → helper\]: second helper task/);
+
+  releaseMain();
+  await run;
+  state = engine.getState();
+  const mainPrompt = a.calls.length > 1 ? a.calls[1].prompt : a.calls[0].prompt;
+  assert.ok(!mainPrompt.includes('first helper task'));
+  assert.ok(!mainPrompt.includes('HELPER1'));
+  assert.ok(!mainPrompt.includes('second handled'));
+});
+
+test('helper model selection prefers claude-code, never dsh, honors config.helper, and picks again when off', async () => {
+  const api = new FakeConnector('api', [reply('api reply\n[AGREE]')]);
+  const dsh = new FakeConnector('dsh', [reply('dsh reply\n[AGREE]')]);
+  const cl = new FakeConnector('cl', [reply('cl reply\n[AGREE]')]);
+  const cl2 = new FakeConnector('cl2', [reply('cl2 reply\n[AGREE]')]);
+  const helpers: { model: string; conn: FakeConnector }[] = [];
+  const engine = makeEngine([api, dsh, cl, cl2], {
+    types: { api: 'openai', dsh: 'dsh', cl: 'claude-code', cl2: 'claude-code' },
+    enabled: { dsh: false },
+    createHelperConnector: (model) => {
+      const conn = new FakeConnector('helper', [reply(`from ${model.name}`)]);
+      helpers.push({ model: model.name, conn });
+      return conn;
+    },
+  });
+  await engine.submit('@helper ping');
+  await waitFor(() => helpers.length === 1 && helpers[0].conn.calls.length === 1);
+  assert.equal(helpers[0].model, 'cl');
+  await waitFor(() => engine.getState().helper.status === 'idle');
+
+  await engine.submit('/off cl');
+  await engine.submit('@helper again');
+  await waitFor(() => helpers.length === 2 && helpers[1].conn.calls.length === 1);
+  assert.equal(helpers[1].model, 'cl2');
+  assert.equal(helpers[0].conn.stopCalls, 1);
+  assert.match(helpers[1].conn.calls[0].prompt, /\[helper\]: from cl/);
+  await waitFor(() => engine.getState().helper.status === 'idle');
+
+  await engine.submit('/off cl2');
+  await engine.submit('@helper third');
+  await waitFor(() => helpers.length === 3 && helpers[2].conn.calls.length === 1);
+  assert.equal(helpers[2].model, 'api', 'falls back to openai, never dsh');
+  await waitFor(() => engine.getState().helper.status === 'idle');
+
+  // A configured helper name is preferred when it is enabled.
+  const api2 = new FakeConnector('api', [reply('x\n[AGREE]')]);
+  const cl3 = new FakeConnector('cl', [reply('x\n[AGREE]')]);
+  const picked: string[] = [];
+  const engine2 = makeEngine([api2, cl3], {
+    types: { api: 'openai', cl: 'claude-code' },
+    helper: 'api',
+    createHelperConnector: (model) => {
+      picked.push(model.name);
+      return new FakeConnector('helper', [reply('preferred ok')]);
+    },
+  });
+  await engine2.submit('@helper hi');
+  await waitFor(() => picked.length === 1);
+  assert.deepEqual(picked, ['api']);
+});
+
+test('when no helper is available or it fails to start, the message falls back to the main discussion', async () => {
+  let release!: () => void;
+  const mainTurn: TurnHandler = ({ emit, resolve }) => {
+    emit({ type: 'text_delta', text: 'working' });
+    release = () => {
+      emit({ type: 'text_delta', text: '\ndone\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const dsh = new FakeConnector('dsh', [mainTurn, reply('joined handled\n[AGREE]'), reply('second handled\n[AGREE]')]);
+  const engine = makeEngine([dsh], { types: { dsh: 'dsh' } });
+  const run = engine.submit('start');
+  await waitFor(() => !!release, 'main turn did not start');
+  await engine.submit('plain message');
+  assert.deepEqual(engine.getState().queued, ['plain message']);
+  assert.ok(
+    infos(engine.getState()).some(
+      (e) => e.text.includes('No helper model is available') && e.text.includes('joins the main discussion'),
+    ),
+  );
+  release();
+  await run;
+  let state = engine.getState();
+  assert.ok(state.entries.some((e) => e.kind === 'user' && e.text === 'plain message' && !e.to));
+  assert.match(dsh.calls[1].prompt, /\[owner\]: plain message/);
+  assert.equal(state.helper.status, 'none');
+
+  // @helper with no helper while main is idle starts a main discussion, still not losing the text.
+  await engine.submit('@helper second try');
+  state = engine.getState();
+  assert.ok(state.entries.some((e) => e.kind === 'user' && e.text === 'second try' && !e.to));
+  assert.match(dsh.calls[2].prompt, /\[owner\]: second try/);
+
+  // A helper that fails to start falls back the same way.
+  let release2!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'busy' });
+      release2 = () => {
+        emit({ type: 'text_delta', text: '\nfinished\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('fallback handled\n[AGREE]'),
+  ]);
+  const failing = new FakeConnector('helper', [], {
+    startImpl: async () => {
+      throw new Error('boom start');
+    },
+  });
+  const engine2 = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => failing,
+  });
+  const run2 = engine2.submit('go');
+  await waitFor(() => !!release2, 'main turn did not start');
+  await engine2.submit('not lost');
+  let state2 = engine2.getState();
+  assert.deepEqual(state2.queued, ['not lost']);
+  assert.ok(
+    infos(state2).some(
+      (e) => e.text.includes('could not start') && e.text.includes('boom start') && e.text.includes('joins the main discussion'),
+    ),
+  );
+  release2();
+  await run2;
+  state2 = engine2.getState();
+  assert.match(a.calls[1].prompt, /\[owner\]: not lost/);
+  assert.ok(!state2.entries.some((e) => e.kind === 'assistant' && e.model === 'helper'));
+});
+
+test('/tell passes the last owner message to the helper on to the main discussion, word for word', async () => {
+  let releaseMain!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'main' });
+      releaseMain = () => {
+        emit({ type: 'text_delta', text: '\ndone\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('got it\n[AGREE]'),
+    reply('started from tell\n[AGREE]'),
+  ]);
+  const helperConn = new FakeConnector('helper', [reply('ok'), reply('note received')]);
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  await engine.submit('/tell');
+  assert.ok(
+    infos(engine.getState()).some((e) => e.text.includes('No message has been sent to the helper')),
+  );
+
+  const run = engine.submit('main start');
+  await waitFor(() => !!releaseMain, 'main turn did not start');
+  await engine.submit('please keep the old format');
+  await waitFor(() => helperConn.calls.length === 1 && engine.getState().helper.status === 'idle');
+  await engine.submit('/tell');
+  assert.deepEqual(engine.getState().queued, ['please keep the old format']);
+  releaseMain();
+  await run;
+  let state = engine.getState();
+  assert.equal(helperConn.calls.length, 1);
+  assert.match(a.calls[1].prompt, /\[owner\]: please keep the old format/);
+  assert.ok(!a.calls[1].prompt.includes('ok'));
+  assert.ok(
+    state.entries.some(
+      (e) => e.kind === 'user' && e.text === 'please keep the old format' && !e.to,
+    ),
+  );
+
+  // With the main discussion idle, /tell starts a new discussion; @helper uses the text without the mention.
+  await engine.submit('@helper second note');
+  await waitFor(() => helperConn.calls.length === 2 && engine.getState().helper.status === 'idle');
+  await engine.submit('/tell');
+  state = engine.getState();
+  assert.match(a.calls[2].prompt, /\[owner\]: second note/);
+  assert.ok(!a.calls[2].prompt.includes('note received'));
+  assert.ok(state.entries.some((e) => e.kind === 'user' && e.text === 'second note' && !e.to));
+});
+
+test('/stop helper stops its turn, drops waiting messages, and keeps the main discussion running', async () => {
+  let releaseMain!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'main working' });
+      releaseMain = () => {
+        emit({ type: 'text_delta', text: '\nmain done\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+  ]);
+  const helperConn = new FakeConnector('helper', [
+    ({ emit }) => {
+      emit({ type: 'text_delta', text: 'partial helper' });
+    },
+    reply('after stop\nhelper ok'),
+  ]);
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  await engine.submit('/stop helper');
+  assert.ok(infos(engine.getState()).some((e) => e.text.includes('helper is not running')));
+
+  const run = engine.submit('main start');
+  await waitFor(() => !!releaseMain, 'main turn did not start');
+  await engine.submit('task one');
+  await waitFor(() => helperConn.calls.length === 1 && engine.getState().helper.status === 'speaking');
+  await engine.submit('task two');
+  await engine.submit('task three');
+  assert.equal(engine.getState().helper.queued, 2);
+
+  await engine.submit('/stop helper');
+  let state = engine.getState();
+  assert.equal(helperConn.interrupted, 1);
+  assert.ok(
+    infos(state).some(
+      (e) => e.text.includes('Helper stopped') && e.text.includes('Dropped 2 waiting messages'),
+    ),
+  );
+  assert.ok(
+    state.entries.some(
+      (e) => e.kind === 'assistant' && e.model === 'helper' && e.text === 'partial helper' && e.interrupted,
+    ),
+  );
+  assert.equal(state.helper.queued, 0);
+  assert.equal(state.helper.status, 'idle');
+  assert.equal(state.busy, true, 'the main discussion was not stopped');
+
+  await engine.submit('task four');
+  await waitFor(() => helperConn.calls.length === 2 && engine.getState().helper.status === 'idle');
+  assert.match(helperConn.calls[1].prompt, /\[owner → helper\]: task four/);
+  assert.ok(!helperConn.calls[1].prompt.includes('task two'));
+  assert.ok(!helperConn.calls[1].prompt.includes('task three'));
+
+  releaseMain();
+  await run;
+  assert.equal(engine.getState().busy, false);
+});
+
+test('the helper sees room status and files the main models changed; only approved helper actions reach main models', async () => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'collab-helper-context-'));
+  try {
+    const mainPath = path.join(cwd, 'main.ts');
+    const deniedPath = path.join(cwd, 'denied.ts');
+    const a = new FakeConnector('a', [
+      ({ connector, emit, resolve }) => {
+        connector.onApproval = () => {
+          emit({ type: 'text_delta', text: '\nmain edited\n[AGREE]' });
+          resolve({ reason: 'completed' });
+        };
+        emit({ type: 'tool', summary: `edit ${mainPath}`, toolUseId: 'call-1' });
+        emit({
+          type: 'approval',
+          approvalId: 'edit-1',
+          summary: `edit ${mainPath}`,
+          editPath: mainPath,
+        });
+      },
+      reply('main later\n[AGREE]'),
+    ]);
+    const helperTurn: TurnHandler = ({ connector, emit, resolve }) => {
+      emit({ type: 'tool', summary: 'run: echo helper', toolUseId: 'h-call-1' });
+      emit({ type: 'approval', approvalId: 'h-1', summary: 'run: echo helper' });
+      connector.onApproval = (_id, allowed) => {
+        emit({ type: 'text_delta', text: allowed ? 'helper ran it' : 'helper skipped it' });
+        resolve({ reason: 'completed' });
+      };
+    };
+    const helperConn = new FakeConnector('helper', [
+      helperTurn,
+      ({ connector, emit, resolve }) => {
+        emit({ type: 'approval', approvalId: 'h-2', summary: 'edit denied helper file' });
+        connector.onApproval = () => {
+          emit({ type: 'text_delta', text: 'denied noted' });
+          resolve({ reason: 'completed' });
+        };
+      },
+    ]);
+    const engine = makeEngine([a], {
+      cwd,
+      types: { a: 'claude-code' },
+      createHelperConnector: () => helperConn,
+    });
+    await engine.submit('/auto edits');
+    await engine.submit('edit main');
+    const state = engine.getState();
+    const mainEdit = state.entries.find(
+      (e) => e.kind === 'approval' && e.summary === `edit ${mainPath}`,
+    ) as any;
+    assert.equal(mainEdit?.decision, 'approved');
+    assert.equal(mainEdit?.auto, true);
+
+    // The helper asks for approval separately; helper actions are never auto-approved.
+    await engine.submit('@helper check the work');
+    await waitFor(
+      () =>
+        engine.getState().pendingApproval?.source === 'helper' &&
+        engine.getState().pendingApproval?.model === 'helper',
+    );
+    const helperApproval = engine.getState().pendingApproval!;
+    await engine.answerApproval(true, helperApproval.id);
+    await waitFor(() => helperConn.calls.length === 1 && engine.getState().helper.status === 'idle');
+    assert.match(helperConn.calls[0].prompt, /Room status for context:/);
+    assert.ok(helperConn.calls[0].prompt.includes(mainPath));
+    assert.match(helperConn.calls[0].prompt, /Files changed by the main models:/);
+    assert.ok(engine.getState().entries.some((e) => e.kind === 'tool' && e.model === 'helper'));
+
+    // A denied helper action is not passed on, and neither is the helper conversation.
+    await engine.submit('@helper try something else');
+    await waitFor(() => engine.getState().pendingApproval?.summary === 'edit denied helper file');
+    await engine.answerApproval(false, engine.getState().pendingApproval!.id);
+    await waitFor(() => helperConn.calls.length === 2 && engine.getState().helper.status === 'idle');
+
+    await engine.submit('next main');
+    const prompt = a.calls[1].prompt;
+    assert.match(prompt, /\[helper tool\]: run: echo helper/);
+    assert.ok(!prompt.includes('edit denied helper file'));
+    assert.ok(!prompt.includes('check the work'));
+    assert.ok(!prompt.includes('helper ran it'));
+    assert.ok(!prompt.includes('try something else'));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('Esc stops only the main discussion while the helper keeps working, and stops the helper when main is idle', async () => {
+  let releaseMain!: () => void;
+  let releaseHelper!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'main partial' });
+      releaseMain = () => {
+        emit({ type: 'text_delta', text: ' rest\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+  ]);
+  const helperConn = new FakeConnector('helper', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'helper partial' });
+      releaseHelper = () => {
+        emit({ type: 'text_delta', text: ' finished' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('helper later'),
+  ]);
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  const run = engine.submit('main start');
+  await waitFor(() => !!releaseMain, 'main turn did not start');
+  await engine.submit('helper task');
+  await waitFor(() => !!releaseHelper && engine.getState().helper.status === 'speaking');
+
+  await engine.interrupt();
+  await run;
+  let state = engine.getState();
+  assert.equal(a.interrupted, 1);
+  assert.equal(helperConn.interrupted, 0);
+  assert.equal(state.helper.status, 'speaking');
+  assert.equal(state.helper.streaming, 'helper partial');
+  assert.ok(
+    state.entries.some(
+      (e) => e.kind === 'assistant' && e.model === 'a' && e.text === 'main partial' && e.interrupted,
+    ),
+  );
+  releaseHelper();
+  await waitFor(() => engine.getState().helper.status === 'idle');
+  state = engine.getState();
+  assert.ok(
+    state.entries.some(
+      (e) => e.kind === 'assistant' && e.model === 'helper' && e.text === 'helper partial finished',
+    ),
+  );
+
+  // Now the main discussion is idle; Esc stops the helper.
+  const helper2 = new FakeConnector('helper', [
+    () => {
+      // waits for interrupt
+    },
+    reply('after esc'),
+  ]);
+  const engine2 = makeEngine([new FakeConnector('a', [])], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helper2,
+  });
+  await engine2.submit('@helper work');
+  await waitFor(() => helper2.calls.length === 1 && engine2.getState().helper.status === 'speaking');
+  await engine2.interrupt();
+  state = engine2.getState();
+  assert.equal(helper2.interrupted, 1);
+  assert.equal(state.helper.status, 'idle');
+  assert.equal(state.busy, false);
+  await engine2.submit('@helper again');
+  await waitFor(() => helper2.calls.length === 2 && engine2.getState().helper.status === 'idle');
+});
+
+test('helper questions and answers stay out of the main history', async () => {
+  const a = new FakeConnector('a', [reply('main first\n[AGREE]'), reply('main second\n[AGREE]')]);
+  const helperConn = new FakeConnector('helper', [
+    ({ connector, emit, resolve }) => {
+      emit({
+        type: 'question',
+        questionId: 'hq',
+        questions: [
+          { id: '0', question: 'Should I check logs?', options: [{ label: 'Yes' }, { label: 'No' }] },
+        ],
+      });
+      connector.onQuestion = (_id, answers) => {
+        emit({
+          type: 'text_delta',
+          text: `\nchecked: ${answers[0]?.selected?.[0] ?? '?'}`,
+        });
+        resolve({ reason: 'completed' });
+      };
+    },
+  ]);
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  await engine.submit('main start');
+  await engine.submit('@helper do it');
+  await waitFor(() => engine.getState().pendingQuestion?.model === 'helper');
+  assert.equal(engine.getState().pendingQuestion?.source, 'helper');
+  await engine.submit('1');
+  await waitFor(() => helperConn.calls.length === 1 && engine.getState().helper.status === 'idle');
+  let state = engine.getState();
+  assert.deepEqual(helperConn.questions, [
+    { id: 'hq', answers: [{ id: '0', selected: ['Yes'] }] },
+  ]);
+  assert.ok(state.entries.some((e) => e.kind === 'answer' && e.model === 'helper' && e.text === 'Yes'));
+  assert.ok(
+    state.entries.some((e) => e.kind === 'assistant' && e.model === 'helper' && e.text.includes('checked: Yes')),
+  );
+
+  await engine.submit('main again');
+  const prompt = a.calls[1].prompt;
+  assert.ok(!prompt.includes('Should I check logs?'));
+  assert.ok(!prompt.includes('checked: Yes'));
+  assert.ok(!prompt.includes('do it'));
+});
+
+test('/new stops the helper session and clears its history and last helper message', async () => {
+  const a = new FakeConnector('a', [reply('a old\n[AGREE]'), reply('a new\n[AGREE]')]);
+  const helpers: FakeConnector[] = [];
+  let n = 0;
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => {
+      n += 1;
+      const conn = new FakeConnector('helper', [reply(n === 1 ? 'old helper' : 'new helper')]);
+      helpers.push(conn);
+      return conn;
+    },
+  });
+  await engine.submit('@helper old task');
+  await waitFor(() => helpers.length === 1 && engine.getState().helper.status === 'idle');
+  assert.equal(engine.getState().helper.model, 'a');
+
+  await engine.submit('/new');
+  let state = engine.getState();
+  assert.equal(helpers[0].stopCalls, 1);
+  assert.equal(state.helper.status, 'idle');
+  assert.equal(state.entries.length, 1);
+  assert.equal(state.entries[0].kind, 'info');
+  await engine.submit('/tell');
+  assert.ok(
+    infos(engine.getState()).some((e) => e.text.includes('No message has been sent to the helper')),
+  );
+
+  await engine.submit('@helper new task');
+  await waitFor(() => helpers.length === 2 && engine.getState().helper.status === 'idle');
+  state = engine.getState();
+  assert.equal(helpers[1].startCalls, 1);
+  const prompt = helpers[1].calls[0].prompt;
+  assert.match(prompt, /You are "helper"/);
+  assert.match(prompt, /\[owner → helper\]: new task/);
+  assert.ok(!prompt.includes('old task'));
+  assert.ok(!prompt.includes('old helper'));
+  assert.ok(
+    state.entries.some((e) => e.kind === 'assistant' && e.model === 'helper' && e.text === 'new helper'),
+  );
+});
+
+test('@all with a helper approval on screen and main idle starts a new discussion instead of sticking', async () => {
+  const a = new FakeConnector('a', [reply('main answer\n[AGREE]')]);
+  const helperConn = new FakeConnector('helper', [
+    ({ connector, emit, resolve }) => {
+      connector.onApproval = () => {
+        emit({ type: 'text_delta', text: 'helper done' });
+        resolve({ reason: 'completed' });
+      };
+      emit({ type: 'approval', approvalId: 'h1', summary: 'run: helper cmd' });
+    },
+  ]);
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  await engine.submit('@helper wait');
+  await waitFor(() => engine.getState().pendingApproval?.source === 'helper');
+  await engine.submit('@all hello room');
+  const state = engine.getState();
+  assert.equal(state.queued.length, 0);
+  assert.equal(state.busy, false);
+  assert.equal(a.calls.length, 1);
+  assert.match(a.calls[0].prompt, /\[owner\]: @all hello room/);
+  assert.equal(state.pendingApproval?.source, 'helper');
+  await engine.interrupt();
+  await waitFor(() => engine.getState().helper.status === 'idle');
+});
+
+test('a helper that fails to start after the main discussion ended starts a new discussion', async () => {
+  let releaseMain!: () => void;
+  let rejectStart!: (err: Error) => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'main' });
+      releaseMain = () => {
+        emit({ type: 'text_delta', text: '\ndone\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('fallback room\n[AGREE]'),
+  ]);
+  const helperConn = new FakeConnector('helper', [], {
+    startImpl: () =>
+      new Promise<void>((_resolve, reject) => {
+        rejectStart = reject;
+      }),
+  });
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  const mainRun = engine.submit('main start');
+  await waitFor(() => !!releaseMain, 'main turn did not start');
+  const pending = engine.submit('message during start');
+  await waitFor(() => helperConn.startCalls === 1);
+  releaseMain();
+  await mainRun;
+  rejectStart(new Error('boom later'));
+  await pending;
+  const state = engine.getState();
+  assert.equal(state.queued.length, 0);
+  assert.equal(state.busy, false);
+  assert.equal(a.calls.length, 2);
+  assert.match(a.calls[1].prompt, /\[owner\]: message during start/);
+  assert.ok(state.entries.some((e) => e.kind === 'user' && e.text === 'message during start' && !e.to));
+  assert.ok(
+    infos(state).some(
+      (e) => e.text.includes('could not start') && e.text.includes('starts a new discussion instead'),
+    ),
+  );
+});
+
+test('two messages sent while the helper is starting share one start and keep their order', async () => {
+  let releaseStart!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseStart = resolve;
+  });
+  const helperConn = new FakeConnector('helper', [reply('one answer'), reply('two answer')], {
+    startImpl: () => gate,
+  });
+  const engine = makeEngine([new FakeConnector('a', [])], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  const p1 = engine.submit('@helper one');
+  const p2 = engine.submit('@helper two');
+  await waitFor(() => helperConn.startCalls === 1);
+  releaseStart();
+  await Promise.all([p1, p2]);
+  await waitFor(() => helperConn.calls.length === 2 && engine.getState().helper.status === 'idle');
+  assert.equal(helperConn.startCalls, 1);
+  assert.match(helperConn.calls[0].prompt, /\[owner → helper\]: one/);
+  assert.ok(!helperConn.calls[0].prompt.includes('[owner → helper]: two'));
+  assert.match(helperConn.calls[1].prompt, /\[owner → helper\]: two/);
+  const texts = assistants(engine.getState())
+    .filter((e) => e.model === 'helper')
+    .map((e) => e.text);
+  assert.deepEqual(texts, ['one answer', 'two answer']);
+});
+
+test('two messages sent while the helper fails to start both fall back to the main discussion in order', async () => {
+  let releaseMain!: () => void;
+  let failStart!: (err: Error) => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'main' });
+      releaseMain = () => {
+        emit({ type: 'text_delta', text: '\ndone\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('joined both\n[AGREE]'),
+  ]);
+  const helperConn = new FakeConnector('helper', [], {
+    startImpl: () =>
+      new Promise<void>((_resolve, reject) => {
+        failStart = reject;
+      }),
+  });
+  const engine = makeEngine([a], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  const mainRun = engine.submit('start');
+  await waitFor(() => !!releaseMain, 'main turn did not start');
+  const p1 = engine.submit('first fallback');
+  const p2 = engine.submit('second fallback');
+  await waitFor(() => helperConn.startCalls === 1);
+  failStart(new Error('boom start'));
+  await Promise.all([p1, p2]);
+  assert.deepEqual(engine.getState().queued, ['first fallback', 'second fallback']);
+  assert.equal(helperConn.startCalls, 1);
+  releaseMain();
+  await mainRun;
+  const state = engine.getState();
+  assert.equal(state.busy, false);
+  assert.match(a.calls[1].prompt, /\[owner\]: first fallback/);
+  assert.match(a.calls[1].prompt, /\[owner\]: second fallback/);
+  assert.ok(a.calls[1].prompt.indexOf('first fallback') < a.calls[1].prompt.indexOf('second fallback'));
+});
+
+test('/on of an earlier model keeps the helper session while its own model is usable', async () => {
+  let releaseHelper!: () => void;
+  const b = new FakeConnector('b', [reply('b main\n[AGREE]')]);
+  const a = new FakeConnector('a', [reply('a main\n[AGREE]')]);
+  const helperConn = new FakeConnector('helper', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'working' });
+      releaseHelper = () => {
+        emit({ type: 'text_delta', text: ' done' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('second helper answer'),
+  ]);
+  const seenModels: string[] = [];
+  const engine = makeEngine([b, a], {
+    types: { b: 'claude-code', a: 'claude-code' },
+    enabled: { b: false },
+    createHelperConnector: (model) => {
+      seenModels.push(model.name);
+      return helperConn;
+    },
+  });
+  await engine.submit('@helper first');
+  await waitFor(() => !!releaseHelper && engine.getState().helper.status === 'speaking');
+  await engine.submit('/on b');
+  assert.equal(engine.getState().helper.status, 'speaking');
+  await engine.submit('@helper second');
+  assert.deepEqual(seenModels, ['a']);
+  assert.equal(helperConn.interrupted, 0);
+  releaseHelper();
+  await waitFor(() => helperConn.calls.length === 2 && engine.getState().helper.status === 'idle');
+  assert.deepEqual(seenModels, ['a']);
+  assert.match(helperConn.calls[1].prompt, /\[owner → helper\]: second/);
+  assert.match(engine.getState().helper.model ?? '', /^a$/);
+});
+
+test('turning off the helper model switches it and carries waiting messages over', async () => {
+  let releaseA!: () => void;
+  const mainA = new FakeConnector('a', [reply('x')]);
+  const mainB = new FakeConnector('b', [reply('x')]);
+  const created: { model: string; conn: FakeConnector }[] = [];
+  const engine = makeEngine([mainA, mainB], {
+    types: { a: 'claude-code', b: 'claude-code' },
+    createHelperConnector: (model) => {
+      const conn = new FakeConnector(
+        'helper',
+        model.name === 'a'
+          ? [
+              ({ emit, resolve }) => {
+                emit({ type: 'text_delta', text: 'a working' });
+                releaseA = () => {
+                  emit({ type: 'text_delta', text: ' a done' });
+                  resolve({ reason: 'completed' });
+                };
+              },
+            ]
+          : [reply('b handled second'), reply('b handled third')],
+      );
+      created.push({ model: model.name, conn });
+      return conn;
+    },
+  });
+  await engine.submit('@helper first');
+  await waitFor(() => !!releaseA && engine.getState().helper.status === 'speaking');
+  await engine.submit('@helper second');
+  await engine.submit('/off a');
+  await engine.submit('@helper third');
+  await waitFor(
+    () =>
+      created.length === 2 &&
+      created[1].conn.calls.length === 2 &&
+      engine.getState().helper.status === 'idle',
+  );
+  assert.deepEqual(
+    created.map((c) => c.model),
+    ['a', 'b'],
+  );
+  assert.equal(created[0].conn.stopCalls, 1);
+  assert.match(created[1].conn.calls[0].prompt, /\[owner → helper\]: second/);
+  assert.ok(!created[1].conn.calls[0].prompt.includes('third'));
+  assert.match(created[1].conn.calls[1].prompt, /\[owner → helper\]: third/);
+  const texts = assistants(engine.getState())
+    .filter((e) => e.model === 'helper')
+    .map((e) => e.text);
+  assert.ok(texts.includes('b handled second'));
+  assert.ok(texts.includes('b handled third'));
+});
+
+test('a model named helper-2 is not treated as the helper mention', async () => {
+  const helper2 = new FakeConnector('helper-2', [reply('model reply\n[AGREE]')]);
+  const helperConn = new FakeConnector('helper', [reply('wrong')]);
+  const engine = makeEngine([helper2], {
+    types: { 'helper-2': 'openai' },
+    createHelperConnector: () => helperConn,
+  });
+  await engine.submit('@helper-2 hello');
+  assert.equal(helperConn.startCalls, 0);
+  assert.equal(helperConn.calls.length, 0);
+  assert.equal(helper2.calls.length, 1);
+  assert.match(helper2.calls[0].prompt, /\[owner\]: @helper-2 hello/);
+});
+
+test('an openai helper receives room status and changed files in its request history', async () => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'collab-openai-helper-'));
+  try {
+    const mainPath = path.join(cwd, 'm.ts');
+    const a = new FakeConnector('a', [reply('main\n[AGREE]')]);
+    const helperConn = new FakeConnector('helper', [reply('status answer')]);
+    const engine = makeEngine([a], {
+      cwd,
+      types: { a: 'openai' },
+      createHelperConnector: () => helperConn,
+    });
+    addApproval(engine, 'main', 'a', a, 'e1', 'edit main file', { editPath: mainPath });
+    await engine.answerApproval(true);
+    await engine.submit('@helper how far?');
+    await waitFor(() => helperConn.calls.length === 1 && engine.getState().helper.status === 'idle');
+    const req = helperConn.calls[0];
+    assert.ok(
+      req.history.some(
+        (h) =>
+          h.label === 'status' &&
+          h.text.includes('Room status for context:') &&
+          h.text.includes(mainPath),
+      ),
+      'status facts and changed files are in request.history for the openai connector',
+    );
+    assert.ok(req.prompt.includes(mainPath));
+    assert.ok(!req.history.some((h) => h.label === 'owner'));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('/new while the helper is starting does not put the old helper message in the new room', async () => {
+  let releaseStart!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseStart = resolve;
+  });
+  const helperConn = new FakeConnector('helper', [reply('late')], {
+    startImpl: () => gate,
+  });
+  const engine = makeEngine([new FakeConnector('a', [reply('x\n[AGREE]')])], {
+    types: { a: 'claude-code' },
+    createHelperConnector: () => helperConn,
+  });
+  const oldSubmit = engine.submit('@helper old task');
+  await waitFor(() => helperConn.startCalls === 1);
+  await engine.submit('/new');
+  releaseStart();
+  await oldSubmit;
+  const state = engine.getState();
+  assert.ok(!state.entries.some((e) => e.kind === 'user' && e.text === 'old task'));
+  assert.ok(state.entries.every((e) => e.kind === 'info'));
+  assert.equal(helperConn.calls.length, 0);
 });

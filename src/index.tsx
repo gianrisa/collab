@@ -27,7 +27,7 @@ Keys:
   Ctrl+O          show or hide tool call and approval details
   Ctrl+C twice    quit and stop agents collab started
 
-Commands: /help /models /on <name> /off <name> /limit <n> /continue /auto on|edits|off /new /quit`;
+Commands: /help /models /status /on <name> /off <name> /limit <n> /continue /auto on|edits|off /tell /stop helper /new /quit`;
 }
 
 function restoreTerminal(): void {

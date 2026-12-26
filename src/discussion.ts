@@ -3,7 +3,7 @@ import { createConnector } from './connectors/index.js';
 import { autoEditsBlockedReason, isSafeProjectEdit } from './auto-edits.js';
 import { MemoryStorage, Storage, type EntryStore } from './storage.js';
 import { loadProjectInstructions, type ProjectInstructions } from './instructions.js';
-import { buildIntroduction } from './prompt.js';
+import { buildHelperIntroduction, buildIntroduction } from './prompt.js';
 import type {
   AgentEvent,
   AgreementMark,
@@ -15,6 +15,7 @@ import type {
   Config,
   Connector,
   ErrorEntry,
+  HelperState,
   HistoryItem,
   InfoEntry,
   ModelConfig,
@@ -95,6 +96,27 @@ interface QuestionItem extends RequestBase {
 
 type RequestItem = ApprovalItem | QuestionItem;
 
+interface HelperInboxItem {
+  text: string;
+}
+
+interface HelperSession {
+  model: ModelConfig;
+  connector: Connector;
+  started: boolean;
+  firstTurnDone: boolean;
+  lastDelivered: number;
+  status: 'idle' | 'starting' | 'speaking' | 'unavailable';
+  streaming: string | null;
+  turnStartedAt: number | null;
+  turnToken: number;
+  interruptRequested: boolean;
+  inbox: HelperInboxItem[];
+  activeLoop: Promise<void> | null;
+  startPromise: Promise<void> | null;
+  lastError?: string;
+}
+
 type SelectStep = { type: 'speaker'; model: InternalModel } | { type: 'end'; keep?: boolean };
 
 const HELP_TEXT = [
@@ -108,11 +130,14 @@ const HELP_TEXT = [
   '  /status          show who is working, turn, elapsed time, last action and waiting requests',
   '  /auto edits      approve file edits inside this project; still ask for the rest',
   '  /auto on|off     approve every tool request automatically (off by default)',
+  '  /tell            pass your last message to the helper on to the main discussion',
+  '  /stop helper     stop the helper turn and drop its waiting messages',
   '  /new             start a fresh room and fresh agent sessions',
   '  /quit            quit (stops started agents)',
   '',
   'Input:',
-  '  Enter            send; during a discussion it joins the discussion at the next turn',
+  '  Enter            send; plain text during a discussion goes to the helper, @name/@all join it',
+  '  @helper ...      send to the helper even when the main discussion is not running',
   '  @name ...        only the named models reply, once each, in order',
   '  @all ...         same as unaddressed',
   '  y + Enter / n + Enter  approve or deny a pending tool request',
@@ -127,6 +152,8 @@ export interface EngineOptions {
   cwd: string;
   connectors?: Map<string, Connector>;
   createConnector?: (model: ModelConfig, cwd: string) => Connector;
+  /** Factory for the helper's own connector; defaults to createConnector. */
+  createHelperConnector?: (model: ModelConfig, cwd: string) => Connector;
   store?: EntryStore | null;
   storeFactory?: (sessionId: string) => EntryStore;
   sessionId?: string;
@@ -147,6 +174,8 @@ export class DiscussionEngine {
   private readonly cwd: string;
   private readonly models: InternalModel[];
   private readonly clock: () => number;
+  private readonly createHelperConnector: (model: ModelConfig, cwd: string) => Connector;
+  private readonly helperPreference?: string;
   private readonly storeFactory?: (sessionId: string) => EntryStore;
   private readonly onQuit?: () => void;
   private store: EntryStore | null;
@@ -157,7 +186,13 @@ export class DiscussionEngine {
   private lastLimit: number;
 
   private entries: ChatEntry[] = [];
+  /** History delivered to the main models (no helper conversation). */
   private agentHistory: HistoryItem[] = [];
+  /** History delivered to the helper: main room entries plus its own conversation. */
+  private helperHistory: HistoryItem[] = [];
+  private helperSession: HelperSession | null = null;
+  private lastHelperOwnerMessage: string | null = null;
+  private mainChangedFiles = new Set<string>();
   private idCounter = 0;
   private listeners = new Set<(state: RoomState) => void>();
 
@@ -190,6 +225,8 @@ export class DiscussionEngine {
     this.storeFactory = options.storeFactory;
     const factory =
       options.createConnector ?? ((model: ModelConfig, cwd: string) => createConnector(model, cwd));
+    this.createHelperConnector = options.createHelperConnector ?? factory;
+    this.helperPreference = options.config.helper;
     this.models = options.config.models.map((config) => {
       const injected = options.connectors?.get(config.name);
       const connector = injected ?? factory(config, options.cwd);
@@ -239,6 +276,7 @@ export class DiscussionEngine {
       limit: d?.turnLimit ?? this.lastLimit,
       limitReached: !!d?.pausedAtLimit,
       streaming: this.streaming ? { ...this.streaming } : null,
+      helper: this.helperState(),
       pendingApproval: this.pendingApproval(),
       pendingQuestion: this.pendingQuestion(),
       queued: [...this.queued],
@@ -307,6 +345,37 @@ export class DiscussionEngine {
     return `req-${this.requestCounter}`;
   }
 
+  private selectHelperModel(): ModelConfig | null {
+    const usable = (m: InternalModel) =>
+      m.enabled && m.available && m.config.type !== 'dsh';
+    if (this.helperPreference) {
+      const preferred = this.findModel(this.helperPreference);
+      if (preferred && usable(preferred)) return preferred.config;
+    }
+    const claude = this.models.find((m) => usable(m) && m.config.type === 'claude-code');
+    if (claude) return claude.config;
+    const api = this.models.find((m) => usable(m) && m.config.type === 'openai');
+    return api ? api.config : null;
+  }
+
+  private helperState(): HelperState {
+    const session = this.helperSession;
+    if (session) {
+      return {
+        model: session.model.name,
+        status: session.status,
+        queued: session.inbox.length,
+        streaming: session.streaming,
+        lastError: session.lastError,
+      };
+    }
+    const candidate = this.selectHelperModel();
+    if (candidate) {
+      return { model: candidate.name, status: 'idle', queued: 0, streaming: null };
+    }
+    return { model: null, status: 'none', queued: 0, streaming: null };
+  }
+
   private findModel(name: string): InternalModel | undefined {
     return this.models.find((m) => m.name === name);
   }
@@ -327,17 +396,40 @@ export class DiscussionEngine {
       /* storage failures must not take down the room */
     }
     if (entry.kind === 'user') {
-      this.agentHistory.push({ label: 'owner', text: entry.text });
+      if (entry.to !== 'helper') {
+        this.agentHistory.push({ label: 'owner', text: entry.text });
+        this.helperHistory.push({ label: 'owner (room)', text: entry.text });
+      }
     } else if (entry.kind === 'assistant') {
-      if (entry.text.trim()) this.agentHistory.push({ label: entry.model, text: entry.text });
+      if (entry.text.trim()) {
+        const item = { label: entry.model, text: entry.text };
+        if (entry.model === 'helper') {
+          this.helperHistory.push(item);
+        } else {
+          this.agentHistory.push({ ...item });
+          this.helperHistory.push({ ...item });
+        }
+      }
       if (this.currentSpeaker?.name === entry.model) this.turnAssistantIds.push(entry.id);
     } else if (entry.kind === 'tool') {
-      this.agentHistory.push({ label: `${entry.model} tool`, text: entry.summary });
+      const item = { label: `${entry.model} tool`, text: entry.summary };
+      if (entry.model === 'helper') {
+        this.helperHistory.push(item);
+      } else {
+        this.agentHistory.push({ ...item });
+        this.helperHistory.push({ ...item });
+      }
     } else if (entry.kind === 'answer') {
-      this.agentHistory.push({
-        label: 'owner',
-        text: `answered ${entry.model}'s question: ${entry.text}`,
-      });
+      if (entry.model === 'helper') {
+        this.helperHistory.push({
+          label: 'owner → helper',
+          text: `answered helper's question: ${entry.text}`,
+        });
+      } else {
+        const text = `answered ${entry.model}'s question: ${entry.text}`;
+        this.agentHistory.push({ label: 'owner', text });
+        this.helperHistory.push({ label: 'owner (room)', text });
+      }
     }
     this.emitChange();
     return entry;
@@ -440,6 +532,23 @@ export class DiscussionEngine {
     return null;
   }
 
+  private parseHelperMessage(line: string): string | null {
+    const m = /^@helper(?:\s+([\s\S]*))?$/.exec(line);
+    if (!m) return null;
+    return (m[1] ?? '').trim();
+  }
+
+  private async deliverToMain(text: string): Promise<void> {
+    const line = text.trim();
+    if (!line) return;
+    if (this.activeLoopPromise) {
+      this.queued.push(line);
+      this.emitChange();
+      return;
+    }
+    await this.startFromOwnerText(line);
+  }
+
   async submit(
     text: string,
     requestId?: string | null,
@@ -455,24 +564,32 @@ export class DiscussionEngine {
       await this.answerQuestion(line);
       return;
     }
-    if (current?.kind === 'approval') {
-      if (/^[yn]$/i.test(line)) {
-        await this.answerApproval(line.toLowerCase() === 'y', current.id);
-        return;
-      }
-      if (line.startsWith('/')) {
-        await this.executeCommand(line);
-        return;
-      }
-      this.queued.push(line);
-      this.emitChange();
+    if (current?.kind === 'approval' && /^[yn]$/i.test(line)) {
+      await this.answerApproval(line.toLowerCase() === 'y', current.id);
       return;
     }
     if (line.startsWith('/')) {
       await this.executeCommand(line);
       return;
     }
+    const helperText = this.parseHelperMessage(line);
+    if (helperText !== null) {
+      if (!helperText) {
+        this.addInfo('Usage: @helper <message>');
+        return;
+      }
+      if (await this.routeToHelper(helperText)) return;
+      await this.deliverToMain(helperText);
+      return;
+    }
     if (this.activeLoopPromise) {
+      const mentions = this.extractOwnerMentions(line);
+      const addressedMain = !mentions.unaddressed || /(^|\s)@all\b/.test(line);
+      if (!addressedMain) {
+        if (await this.routeToHelper(line)) return;
+        await this.deliverToMain(line);
+        return;
+      }
       this.queued.push(line);
       this.emitChange();
       return;
@@ -508,6 +625,12 @@ export class DiscussionEngine {
         return;
       case '/auto':
         await this.commandAuto(arg);
+        return;
+      case '/tell':
+        await this.commandTell();
+        return;
+      case '/stop':
+        await this.commandStop(arg);
         return;
       case '/new':
         await this.commandNew();
@@ -656,10 +779,24 @@ export class DiscussionEngine {
     const activeLoop = this.activeLoopPromise;
     this.activeLoopPromise = null;
     const models = this.models;
-    await Promise.allSettled(models.map((m) => m.connector.stop()));
+    const helperSession = this.helperSession;
+    this.helperSession = null;
+    const helperLoop = helperSession?.activeLoop ?? null;
+    if (helperSession) {
+      helperSession.inbox = [];
+      helperSession.interruptRequested = true;
+    }
+    await Promise.allSettled([
+      ...models.map((m) => m.connector.stop()),
+      ...(helperSession ? [helperSession.connector.stop()] : []),
+    ]);
     if (activeLoop) await activeLoop.catch(() => undefined);
+    if (helperLoop) await helperLoop.catch(() => undefined);
     this.entries = [];
     this.agentHistory = [];
+    this.helperHistory = [];
+    this.lastHelperOwnerMessage = null;
+    this.mainChangedFiles.clear();
     this.turnAssistantIds = [];
     this.idCounter = 0;
     for (const m of models) {
@@ -954,13 +1091,33 @@ export class DiscussionEngine {
       waiting.push(`${count} queued message${count === 1 ? '' : 's'}`);
     }
     lines.push(`  waiting: ${waiting.length > 0 ? waiting.join('; ') : 'nothing'}`);
-    lines.push('  helper: none');
+    const helper = this.helperState();
+    if (!helper.model) {
+      lines.push('  helper: none');
+    } else {
+      let state: string = helper.status;
+      if (
+        helper.status === 'speaking' &&
+        this.helperSession?.turnStartedAt !== null &&
+        this.helperSession?.turnStartedAt !== undefined
+      ) {
+        state += `, ${formatDuration(Math.max(0, this.clock() - this.helperSession.turnStartedAt))}`;
+      }
+      if (helper.status === 'unavailable' && helper.lastError) {
+        state = `unavailable: ${oneLine(helper.lastError, 60)}`;
+      }
+      const queued = helper.queued > 0 ? `, ${helper.queued} waiting` : '';
+      lines.push(`  helper: ${helper.model} (${state}${queued})`);
+    }
     return lines.join('\n');
   }
 
   private lastActionReport(): string {
     if (this.streaming && this.streaming.text.trim()) {
       return `${this.streaming.model}: replying: ${oneLine(this.streaming.text, 80)}`;
+    }
+    if (this.helperSession?.streaming?.trim()) {
+      return `helper: replying: ${oneLine(this.helperSession.streaming, 80)}`;
     }
     for (let i = this.entries.length - 1; i >= 0; i--) {
       const e = this.entries[i];
@@ -1447,6 +1604,417 @@ export class DiscussionEngine {
     }
   }
 
+  // ── helper ──
+
+  private async ensureHelperSession(): Promise<{
+    session: HelperSession | null;
+    reason?: string;
+    orphaned?: string[];
+  }> {
+    const gen = this.generation;
+    const existing = this.helperSession;
+    if (existing) {
+      const own = this.findModel(existing.model.name);
+      const ownUsable =
+        !!own && own.enabled && own.available && own.config.type !== 'dsh';
+      if (ownUsable && existing.status !== 'unavailable') {
+        if (existing.startPromise) {
+          try {
+            await existing.startPromise;
+          } catch (err) {
+            if (gen !== this.generation) return { session: null, reason: 'The room was reset.' };
+            return {
+              session: null,
+              reason: `The helper could not start: ${errorMessage(err)}.`,
+            };
+          }
+        }
+        if (gen !== this.generation) return { session: null, reason: 'The room was reset.' };
+        if (this.helperSession !== existing) {
+          return { session: null, reason: 'The helper was replaced.' };
+        }
+        return { session: existing };
+      }
+    }
+
+    const selected = this.selectHelperModel();
+    let carried: HelperInboxItem[] = [];
+    if (existing) carried = await this.discardHelperSession(existing);
+    const orphaned = carried.map((item) => item.text);
+    if (!selected) {
+      return {
+        session: null,
+        reason: 'No helper model is available (enable a claude-code or openai model).',
+        orphaned,
+      };
+    }
+    let connector: Connector;
+    try {
+      connector = this.createHelperConnector(selected, this.cwd);
+    } catch (err) {
+      return {
+        session: null,
+        reason: `The helper could not be created: ${errorMessage(err)}.`,
+        orphaned,
+      };
+    }
+    const session: HelperSession = {
+      model: selected,
+      connector,
+      started: false,
+      firstTurnDone: false,
+      lastDelivered: 0,
+      status: 'starting',
+      streaming: null,
+      turnStartedAt: null,
+      turnToken: 0,
+      interruptRequested: false,
+      inbox: carried,
+      activeLoop: null,
+      startPromise: null,
+    };
+    this.helperSession = session;
+    session.startPromise = connector.start();
+    try {
+      await session.startPromise;
+      session.started = true;
+      session.startPromise = null;
+      if (gen !== this.generation) {
+        try {
+          await connector.stop();
+        } catch {
+          /* ignore */
+        }
+        if (this.helperSession === session) this.helperSession = null;
+        this.emitChange();
+        return { session: null, reason: 'The room was reset.' };
+      }
+      if (session.status === 'starting') session.status = 'idle';
+    } catch (err) {
+      session.startPromise = null;
+      if (this.helperSession === session) this.helperSession = null;
+      // Do not await cleanup here: all concurrent waiters on startPromise must
+      // return in the order they called, so their fallback messages stay ordered.
+      void connector.stop().catch(() => undefined);
+      return {
+        session: null,
+        reason: `The helper could not start: ${errorMessage(err)}.`,
+        orphaned,
+      };
+    }
+    this.emitChange();
+    return { session };
+  }
+
+  private async discardHelperSession(session: HelperSession): Promise<HelperInboxItem[]> {
+    const active = session.activeLoop;
+    const carried = session.inbox;
+    session.inbox = [];
+    session.interruptRequested = true;
+    this.cancelRequestsForSource('helper');
+    if (session.started) {
+      try {
+        await session.connector.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (active) {
+      try {
+        await active;
+      } catch {
+        /* ignore */
+      }
+    }
+    if (this.helperSession === session) this.helperSession = null;
+    this.emitChange();
+    return carried;
+  }
+
+  private async routeToHelper(text: string): Promise<boolean> {
+    const gen = this.generation;
+    const { session, reason, orphaned } = await this.ensureHelperSession();
+    if (gen !== this.generation) return true;
+    if (!session) {
+      const where = this.activeLoopPromise
+        ? 'joins the main discussion instead'
+        : 'starts a new discussion instead';
+      this.addInfo(`${reason ?? 'No helper is available.'} Your message ${where}.`);
+      if (orphaned) {
+        for (const message of orphaned) await this.deliverToMain(message);
+      }
+      return false;
+    }
+    this.lastHelperOwnerMessage = text;
+    // Chat shows it right away; helperHistory gets it when its turn starts, so
+    // messages dropped by /stop helper never reach the helper later.
+    this.addEntry<UserEntry>({ kind: 'user', text, to: 'helper' });
+    session.inbox.push({ text });
+    this.emitChange();
+    if (!session.activeLoop) void this.runHelperLoop(session, gen);
+    return true;
+  }
+
+  private helperContextLines(): string {
+    const files = [...this.mainChangedFiles].sort();
+    const fileText = files.length > 0 ? files.join(', ') : 'none known';
+    return [
+      'Room status for context:',
+      this.statusReport(),
+      '',
+      `Files changed by the main models: ${fileText}`,
+      'Avoid editing files the main models changed; if you need to, ask the owner first.',
+    ].join('\n');
+  }
+
+  private buildHelperRequest(session: HelperSession): TurnRequest {
+    const others = this.models.filter((m) => m.enabled).map((m) => m.name);
+    const intro = buildHelperIntroduction(others, this.instructions);
+    const fullReplay = !session.firstTurnDone;
+    const raw = fullReplay
+      ? this.helperHistory
+      : this.helperHistory.slice(session.lastDelivered);
+    // A restarted session has no memory, so a full replay includes its own
+    // earlier replies; later turns skip its own messages because it remembers them.
+    const unseen = fullReplay
+      ? raw
+      : raw.filter((h) => h.label !== 'helper' && h.label !== 'helper tool');
+    session.lastDelivered = this.helperHistory.length;
+    const lines = unseen.map(formatHistoryItem);
+    let firstIntro = '';
+    if (fullReplay) {
+      session.firstTurnDone = true;
+      firstIntro = intro;
+    }
+    const promptParts: string[] = [];
+    if (firstIntro) promptParts.push(firstIntro);
+    if (lines.length > 0) {
+      promptParts.push((firstIntro ? 'New messages:\n' : '') + lines.join('\n'));
+    } else if (!firstIntro) {
+      promptParts.push('(no new messages)');
+    }
+    return {
+      prompt: promptParts.join('\n\n'),
+      intro,
+      history: this.helperHistory.map((h) => ({ ...h })),
+    };
+  }
+
+  private handleHelperEvent(session: HelperSession, ev: AgentEvent): void {
+    switch (ev.type) {
+      case 'text_delta': {
+        session.streaming = (session.streaming ?? '') + ev.text;
+        this.emitChange();
+        return;
+      }
+      case 'tool': {
+        if (session.streaming) {
+          const text = session.streaming.replace(/\s+$/, '');
+          session.streaming = null;
+          if (text.trim()) {
+            this.addEntry<AssistantEntry>({ kind: 'assistant', model: 'helper', text });
+          }
+        }
+        this.addEntry<ToolEntry>({
+          kind: 'tool',
+          model: 'helper',
+          summary: ev.summary,
+          toolUseId: ev.toolUseId,
+        });
+        return;
+      }
+      case 'tool_error': {
+        this.addError(ev.text, 'helper');
+        return;
+      }
+      case 'approval':
+      case 'question':
+      case 'question_cancelled': {
+        this.handleRequestEvent('helper', 'helper', session.connector, ev);
+        return;
+      }
+    }
+  }
+
+  private runHelperLoop(session: HelperSession, gen: number): Promise<void> {
+    if (session.activeLoop) return session.activeLoop;
+    const loop = (async () => {
+      await Promise.resolve();
+      while (
+        this.generation === gen &&
+        this.helperSession === session &&
+        session.inbox.length > 0
+      ) {
+        const item = session.inbox.shift()!;
+        await this.runHelperTurn(session, item, gen);
+      }
+    })();
+    session.activeLoop = loop;
+    this.emitChange();
+    const cleanup = (): void => {
+      if (session.activeLoop !== loop) return;
+      session.activeLoop = null;
+      if (
+        this.generation === gen &&
+        this.helperSession === session &&
+        session.inbox.length > 0
+      ) {
+        void this.runHelperLoop(session, gen);
+      } else {
+        this.emitChange();
+      }
+    };
+    void loop.then(cleanup, cleanup);
+    return loop;
+  }
+
+  private async runHelperTurn(
+    session: HelperSession,
+    item: HelperInboxItem,
+    gen: number,
+  ): Promise<void> {
+    // Record this owner message and the current room facts now that its turn starts.
+    this.helperHistory.push({ label: 'owner → helper', text: item.text });
+    this.helperHistory.push({ label: 'status', text: this.helperContextLines() });
+    session.turnToken += 1;
+    const token = session.turnToken;
+    session.status = 'starting';
+    session.streaming = null;
+    session.turnStartedAt = this.clock();
+    session.interruptRequested = false;
+    this.emitChange();
+    const emit: TurnEmit = (ev) => {
+      if (this.generation !== gen || session.turnToken !== token) return;
+      if (session.interruptRequested) return;
+      this.handleHelperEvent(session, ev);
+    };
+    let outcome: TurnOutcome;
+    try {
+      if (!session.started) {
+        await session.connector.start();
+        session.started = true;
+      }
+      if (this.generation !== gen || session.turnToken !== token) return;
+      session.status = 'speaking';
+      this.emitChange();
+      const request = this.buildHelperRequest(session);
+      outcome = await session.connector.sendTurn(request, emit);
+    } catch (err) {
+      outcome = { reason: 'error', error: errorMessage(err), unavailable: !session.started };
+    }
+    if (this.generation !== gen || session.turnToken !== token) return;
+    if (session.interruptRequested && outcome.reason !== 'interrupted') {
+      outcome = { reason: 'interrupted' };
+    }
+    const elapsedMs = Math.max(0, this.clock() - (session.turnStartedAt ?? this.clock()));
+    if (outcome.reason === 'completed') {
+      const text = (session.streaming ?? '').replace(/\s+$/, '');
+      session.streaming = null;
+      if (text.trim()) {
+        this.addEntry<AssistantEntry>({ kind: 'assistant', model: 'helper', text, elapsedMs });
+      }
+    } else if (outcome.reason === 'interrupted') {
+      const text = (session.streaming ?? '').replace(/\s+$/, '');
+      session.streaming = null;
+      if (text.trim()) {
+        this.addEntry<AssistantEntry>({
+          kind: 'assistant',
+          model: 'helper',
+          text,
+          interrupted: true,
+          elapsedMs,
+        });
+      } else {
+        this.addInfo('Helper interrupted.');
+      }
+    } else {
+      const text = (session.streaming ?? '').replace(/\s+$/, '');
+      session.streaming = null;
+      if (text.trim()) {
+        this.addEntry<AssistantEntry>({ kind: 'assistant', model: 'helper', text, elapsedMs });
+      }
+      this.addError(outcome.error || 'helper turn failed', 'helper');
+      if (outcome.unavailable) {
+        session.status = 'unavailable';
+        session.lastError = outcome.error;
+      }
+    }
+    // Only helper requests belong to the helper turn that just ended.
+    this.cancelRequestsForSource('helper');
+    if (session.status !== 'unavailable') session.status = 'idle';
+    session.streaming = null;
+    session.turnStartedAt = null;
+    session.interruptRequested = false;
+    this.emitChange();
+  }
+
+  private isHelperBusy(): boolean {
+    const session = this.helperSession;
+    if (!session) return false;
+    return (
+      session.status === 'speaking' ||
+      session.status === 'starting' ||
+      session.activeLoop !== null ||
+      session.inbox.length > 0
+    );
+  }
+
+  private async stopHelper(): Promise<number> {
+    const session = this.helperSession;
+    if (!session) return 0;
+    const dropped = session.inbox.length;
+    session.inbox = [];
+    session.interruptRequested = true;
+    this.cancelRequestsForSource('helper');
+    const active = session.activeLoop;
+    const busy =
+      session.status === 'speaking' || session.status === 'starting' || active !== null;
+    if (busy && session.started) {
+      try {
+        await session.connector.interrupt();
+      } catch (err) {
+        this.addError(errorMessage(err), 'helper');
+      }
+    }
+    if (active) {
+      try {
+        await active;
+      } catch {
+        /* ignore */
+      }
+    }
+    session.streaming = null;
+    session.turnStartedAt = null;
+    session.interruptRequested = false;
+    if (session.status === 'speaking' || session.status === 'starting') session.status = 'idle';
+    this.emitChange();
+    return dropped;
+  }
+
+  private async commandTell(): Promise<void> {
+    const text = this.lastHelperOwnerMessage;
+    if (!text) {
+      this.addInfo('No message has been sent to the helper yet.');
+      return;
+    }
+    await this.deliverToMain(text);
+  }
+
+  private async commandStop(arg: string): Promise<void> {
+    if (arg.toLowerCase() !== 'helper') {
+      this.addInfo('Usage: /stop helper');
+      return;
+    }
+    if (!this.isHelperBusy()) {
+      this.addInfo('The helper is not running.');
+      return;
+    }
+    const dropped = await this.stopHelper();
+    const droppedText =
+      dropped > 0 ? ` Dropped ${dropped} waiting message${dropped === 1 ? '' : 's'}.` : '';
+    this.addInfo(`Helper stopped.${droppedText}`);
+  }
+
   // ── approvals and questions ──
 
   private findApprovalEntry(entryId: string): ApprovalEntry | undefined {
@@ -1463,6 +2031,13 @@ export class DiscussionEngine {
     const [item] = this.requestQueue.splice(idx, 1) as ApprovalItem[];
     const entry = this.findApprovalEntry(item.entryId);
     if (entry) entry.decision = allowed ? 'approved' : 'denied';
+    if (allowed && item.source === 'helper') {
+      // The main models see one line per approved helper action, never its conversation.
+      this.agentHistory.push({ label: 'helper tool', text: oneLine(item.summary, 200) });
+    }
+    if (allowed && item.source === 'main' && item.editPath) {
+      this.mainChangedFiles.add(item.editPath);
+    }
     try {
       await item.connector.answerApproval(item.connectorId, allowed);
     } catch (err) {
@@ -1599,6 +2174,10 @@ export class DiscussionEngine {
       if (this.currentDiscussion?.pausedAtLimit) {
         this.currentDiscussion = null;
         this.emitChange();
+        return;
+      }
+      if (this.isHelperBusy()) {
+        await this.stopHelper();
       }
       return;
     }
@@ -1648,8 +2227,19 @@ export class DiscussionEngine {
     this.streaming = null;
     const activeLoop = this.activeLoopPromise;
     this.activeLoopPromise = null;
+    const helperSession = this.helperSession;
+    this.helperSession = null;
+    if (helperSession) {
+      helperSession.inbox = [];
+      helperSession.interruptRequested = true;
+    }
     const stops = this.models.map((m) => m.connector.stop().catch(() => undefined));
-    await Promise.allSettled([...stops, activeLoop?.catch(() => undefined)]);
+    if (helperSession) stops.push(helperSession.connector.stop().catch(() => undefined));
+    await Promise.allSettled([
+      ...stops,
+      activeLoop?.catch(() => undefined),
+      helperSession?.activeLoop?.catch(() => undefined),
+    ]);
     this.emitChange();
   }
 }

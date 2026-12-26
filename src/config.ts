@@ -37,6 +37,13 @@ export function validateConfig(raw: unknown): Config {
   if (!Array.isArray(obj.models) || obj.models.length === 0) {
     throw new Error('models must be a non-empty array');
   }
+  let helper: string | undefined;
+  if (obj.helper !== undefined) {
+    if (typeof obj.helper !== 'string' || !obj.helper) {
+      throw new Error('helper must be a model name');
+    }
+    helper = obj.helper;
+  }
   const seen = new Set<string>();
   const models: ModelConfig[] = obj.models.map((item, i) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
@@ -46,7 +53,7 @@ export function validateConfig(raw: unknown): Config {
     if (typeof m.name !== 'string' || !NAME_RE.test(m.name)) {
       throw new Error(`models[${i}].name must be lowercase (letters, digits, _ or -)`);
     }
-    if (m.name === 'you' || m.name === 'all' || m.name === 'owner') {
+    if (m.name === 'you' || m.name === 'all' || m.name === 'owner' || m.name === 'helper') {
       throw new Error(`model name "${m.name}" is reserved`);
     }
     if (seen.has(m.name)) throw new Error(`duplicate model name "${m.name}"`);
@@ -83,7 +90,16 @@ export function validateConfig(raw: unknown): Config {
     }
     return out;
   });
-  return { turnLimit: limit as number, models };
+  if (helper !== undefined) {
+    const chosen = models.find((m) => m.name === helper);
+    if (!chosen) throw new Error(`helper "${helper}" is not a model name`);
+    if (chosen.type === 'dsh') {
+      throw new Error(`helper "${helper}" cannot be a dsh model (it does not reliably ask for approval)`);
+    }
+  }
+  const out: Config = { turnLimit: limit as number, models };
+  if (helper !== undefined) out.helper = helper;
+  return out;
 }
 
 export interface LoadedConfig {

@@ -13,6 +13,8 @@ export interface ModelConfig {
 export interface Config {
   turnLimit: number;
   models: ModelConfig[];
+  /** Preferred model name for the helper session (optional). */
+  helper?: string;
 }
 
 export interface QuestionOption {
@@ -43,6 +45,8 @@ export interface BaseEntry {
 export interface UserEntry extends BaseEntry {
   kind: 'user';
   text: string;
+  /** Set when the owner sent this message to the helper instead of the room. */
+  to?: 'helper';
 }
 
 export type AgreementMark = 'agree' | 'continue';
@@ -175,6 +179,17 @@ export interface ModelState {
 
 export type AutoMode = 'off' | 'edits' | 'on';
 
+export type HelperStatus = 'none' | 'idle' | 'starting' | 'speaking' | 'unavailable';
+
+export interface HelperState {
+  /** Base model config name selected for the helper, or null when none is available. */
+  model: string | null;
+  status: HelperStatus;
+  queued: number;
+  streaming: string | null;
+  lastError?: string;
+}
+
 /** Where a pending approval or question came from. */
 export type RequestSource = 'main' | 'helper';
 
@@ -206,6 +221,7 @@ export interface RoomState {
   limit: number;
   limitReached: boolean;
   streaming: { model: string; text: string } | null;
+  helper: HelperState;
   pendingApproval: PendingApproval | null;
   pendingQuestion: PendingQuestion | null;
   queued: string[];

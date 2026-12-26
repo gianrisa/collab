@@ -156,3 +156,23 @@ test('unreadable config path reports a JSON error rather than overwriting', () =
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('helper config names an enabled model, rejects unknown or dsh, and helper is a reserved model name', () => {
+  const ok = validateConfig({
+    models: [
+      { name: 'claude', type: 'claude-code' },
+      { name: 'q', type: 'openai', baseUrl: 'http://x/v1', model: 'm' },
+    ],
+    helper: 'q',
+  });
+  assert.equal(ok.helper, 'q');
+  const bad: unknown[] = [
+    { models: [{ name: 'claude', type: 'claude-code' }], helper: 'nope' },
+    { models: [{ name: 'claude', type: 'claude-code' }], helper: 5 },
+    { models: [{ name: 'd', type: 'dsh' }, { name: 'claude', type: 'claude-code' }], helper: 'd' },
+    { models: [{ name: 'helper', type: 'claude-code' }] },
+  ];
+  for (const raw of bad) {
+    assert.throws(() => validateConfig(raw), `should reject ${JSON.stringify(raw)}`);
+  }
+});

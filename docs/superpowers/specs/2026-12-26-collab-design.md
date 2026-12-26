@@ -137,9 +137,24 @@ chat. It cannot approve anything or override the room rules.
   cancels the request on screen; Esc again interrupts the discussion.
 - `/new` starts fresh agent sessions, a new chat file, a full turn limit, the original order and
   auto-approval off. The old chat file is kept.
+- **Helper (owner request, 2026-12-26; design `docs/superpowers/specs/2026-12-26-helper-design.md`):**
+  while a main discussion is running, plain text goes to a separate helper session in the same
+  folder; `@all`/`@name` join the main discussion; `@helper ...` always goes to the helper; on an
+  approval, other text continues through these rules. `/tell` forwards the owner's last helper
+  message word for word to the main discussion (or starts one); `/stop helper` stops its turn and
+  drops waiting messages. The helper picks the preferred `"helper"` model if enabled, else the
+  first enabled `claude-code` model, else `openai`; never `dsh`. Its own connector and turn state
+  are separate from the main models', with its own history (main room messages plus its own
+  conversation), `/status` facts and files main models changed with each message. Main models see
+  only one line per approved helper action (`[helper tool]: ...`), never owner-to-helper messages,
+  helper replies, questions, answers or unapproved actions. Helper requests are labelled `helper`,
+  never auto-approved, and cancelled independently by source. No helper available or failure to
+  start falls back to the main discussion and is explained in the chat. `Esc` cancels the request
+  on screen, then stops the main discussion, and stops the helper only if the main discussion is
+  not running. `/new` and quit stop both; `helper` is a reserved model name.
 - Commands: `/help`, `/models` (status), `/status` (live work status), `/on <name>`, `/off <name>`,
-  `/limit <n>`, `/continue`, `/auto on|edits|off`, `/new`, `/quit`. Ctrl+C twice quits and stops
-  the agents collab started.
+  `/limit <n>`, `/continue`, `/auto on|edits|off`, `/tell`, `/stop helper`, `/new`, `/quit`.
+  Ctrl+C twice quits and stops the agents collab started.
 
 ## Adding models
 `~/.config/collab/config.json`; a default is created on first run with `claude` enabled and
@@ -152,7 +167,9 @@ chat. It cannot approve anything or override the room rules.
     { "name": "qwen",   "type": "openai", "enabled": false,
       "baseUrl": "http://localhost:11434/v1", "model": "qwen" } ] }
 ```
-Names are unique, lowercase, and not `you`, `owner` or `all`. `deepseek` is an optional example
+Names are unique, lowercase, and not `you`, `owner`, `all` or `helper`. An optional top-level
+`"helper": "<model name>"` selects the helper's model; an unknown name or a `dsh` model is a
+config error. `deepseek` is an optional example
 (the owner's `claude-deepseek` wrapper is a private command, so it is not in the default config).
 API keys are optional: if `apiKeyEnv` names a set environment variable it is sent as a bearer
 token and is never stored; local servers like Ollama need none. `dsh` starts disabled. A new

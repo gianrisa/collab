@@ -65,11 +65,23 @@ npm test            # build, then run the test suite against scripted fake model
   available in your home folder. `/auto on` approves tool requests automatically (off by
   default); the chat shows a warning and marks each action `(auto-approved)`, the status bar
   shows `AUTO-APPROVE ON`, and `/auto off` restores manual approval. Auto-approval never
-  answers agent questions, and `/new` turns it off. `dsh` never asks. Text you type while a
-  discussion is running joins it between turns: the turn count is kept, earlier agreement no
-  longer counts, and the limit is raised if needed so every model can reply. `@name` makes that
-  model speak next even if it spoke last. `/status` shows who is working, the turn, elapsed time,
-  last action and waiting requests without using a model.
+  answers agent questions, and `/new` turns it off. `dsh` never asks.
+- **Helper.** While a discussion is running, plain text you type goes to a separate helper
+  session in the same folder instead of interrupting the main models. `@all` or `@name` still
+  joins the main discussion between turns: the turn count is kept, earlier agreement no longer
+  counts, the limit is raised if needed so every model can reply, and `@name` can make that
+  model speak next even if it spoke last. `@helper ...` goes to the helper even when no
+  discussion is running. The helper picks the first enabled `claude-code` model (else `openai`,
+  never `dsh`), or the model named by `"helper"` in config, and keeps its own session until
+  `/new` or quit. It answers, asks questions and does tasks one at a time; more messages wait
+  in line. Its requests are labelled `helper`, `/auto` never approves them, and the main
+  models see only one line per approved helper action (`[helper tool]: ...`), not the
+  conversation. `/tell` passes your last helper message to the main discussion word for word;
+  `/stop helper` stops its turn and drops its waiting messages. If no helper is available or it
+  fails to start, your message joins the main discussion (or starts one) and the chat says so.
+  `/status` shows the main speaker, turn, elapsed time, last action, waiting requests and
+  helper state without using a model. `Esc` cancels the request on screen first, then stops the
+  main discussion, and stops the helper only when the main discussion is not running.
 - **Keys.** `↑`/`↓` scroll the chat three lines; `PgUp`/`PgDn` scroll a page. When the view is
   scrolled up, the footer shows `scrolled up — PgDn for newest`. While a long approval is open,
   the same keys scroll the approval instead. `Ctrl+O` shows or hides tool call and approval
@@ -83,8 +95,8 @@ npm test            # build, then run the test suite against scripted fake model
 ### Commands
 
 `/help`, `/models` (status), `/status` (live work status), `/on <name>`, `/off <name>`,
-`/limit <n>`, `/continue`, `/auto on|edits|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the
-agents collab started.
+`/limit <n>`, `/continue`, `/auto on|edits|off`, `/tell`, `/stop helper`, `/new`, `/quit`.
+Ctrl+C twice quits and stops the agents collab started.
 
 ## Models
 
@@ -106,7 +118,9 @@ Configuration lives in `~/.config/collab/config.json`. A default is created on f
 To add another Claude Code-launched model, add an entry like
 `{ "name": "deepseek", "type": "claude-code", "command": "claude-deepseek" }`.
 `claude-deepseek` is your own wrapper that runs Claude Code against DeepSeek's API; it isn't
-included. Names are unique, lowercase, and may not be `you`, `owner` or `all`. API keys are
+included. Names are unique, lowercase, and may not be `you`, `owner`, `all` or `helper`.
+An optional top-level `"helper": "<model name>"` picks the helper's model; unknown names and
+`dsh` models are config errors. API keys are
 optional: when `apiKeyEnv` names an environment variable that is set, its value is sent as a
 bearer token; it is never stored in the config. Local endpoints such as Ollama need no key.
 

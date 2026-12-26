@@ -27,6 +27,7 @@ const MODEL_COLORS = ['cyan', 'magenta', 'green', 'yellow', 'blue', 'red', 'cyan
 const OWNER_COLOR = 'white';
 
 function modelColor(state: RoomState, name: string): string {
+  if (name === 'helper') return 'magenta';
   const idx = state.models.findIndex((m) => m.name === name);
   if (idx < 0) return 'white';
   return MODEL_COLORS[idx % MODEL_COLORS.length];
@@ -101,7 +102,7 @@ function lineWidth(line: VisualLine): number {
 }
 
 function labelFor(state: RoomState): number {
-  const names = ['you', ...state.models.map((m) => m.name), '→'];
+  const names = ['you', 'helper', ...state.models.map((m) => m.name), '→'];
   return Math.max(5, Math.min(14, Math.max(...names.map((n) => n.length)) + 2));
 }
 
@@ -258,6 +259,16 @@ function questionLines(entry: QuestionEntry, width: number): VisualLine[] {
 function entryLines(state: RoomState, entry: ChatEntry, width: number, labelWidth: number): VisualLine[] {
   switch (entry.kind) {
     case 'user': {
+      if (entry.to === 'helper') {
+        const label = 'you → helper '.padEnd(Math.max(labelWidth, 13));
+        return prefixedLines(
+          { text: label, color: OWNER_COLOR, bold: true },
+          ' '.repeat(label.length),
+          entry.text,
+          width,
+          { color: OWNER_COLOR },
+        );
+      }
       return prefixedLines(
         { text: 'you'.padEnd(labelWidth), color: OWNER_COLOR, bold: true },
         ' '.repeat(labelWidth),
@@ -579,8 +590,29 @@ export function App({ engine }: AppProps): React.ReactElement {
       );
       lines.push(...sLines);
     }
+    if (state.helper.streaming) {
+      const label = 'helper'.padEnd(labelWidth);
+      const color = modelColor(state, 'helper');
+      const sLines = prefixedLines(
+        { text: label, color, bold: true },
+        ' '.repeat(labelWidth),
+        state.helper.streaming + '▌',
+        innerWidth,
+        { color: undefined },
+      );
+      lines.push(...sLines);
+    }
     return lines;
-  }, [state.entries, state.streaming, state.models, innerWidth, labelWidth, state.cwd, showDetails]);
+  }, [
+    state.entries,
+    state.streaming,
+    state.helper.streaming,
+    state.models,
+    innerWidth,
+    labelWidth,
+    state.cwd,
+    showDetails,
+  ]);
 
   totalLinesRef.current = chatLines.length;
   const maxTop = Math.max(0, chatLines.length - chatHeight);
@@ -594,14 +626,17 @@ export function App({ engine }: AppProps): React.ReactElement {
       ? pendingQuestion.questions[pendingQuestion.index]
       : undefined;
   const inputPrefix = pendingQuestion ? '? ' : '> ';
+  const helperReady = state.helper.status !== 'none' && state.helper.status !== 'unavailable';
   const placeholder = pendingQuestion
     ? `answer ${pendingQuestion.model}: ${currentQuestion?.question ?? ''}`
     : state.pendingApproval
       ? state.busy
-        ? 'type y or n, then Enter (other text queues)'
+        ? 'type y or n, then Enter (other text continues)'
         : 'type y or n, then Enter'
       : state.busy
-        ? 'Type to queue a message for after this turn…'
+        ? helperReady
+          ? 'Message the helper (main discussion keeps running)…'
+          : 'Type to join the discussion after this turn…'
         : 'Message the room…';
   let inputSegments: Segment[];
   if (input.length === 0) {
@@ -669,6 +704,11 @@ export function App({ engine }: AppProps): React.ReactElement {
   }
   if (state.queued.length > 0) {
     footerStatus.push({ text: `  · ${state.queued.length} queued`, color: 'yellow' });
+  }
+  if (state.helper.status === 'speaking' || state.helper.status === 'starting') {
+    footerStatus.push({ text: '  · helper working', color: 'magenta' });
+  } else if (state.helper.queued > 0) {
+    footerStatus.push({ text: `  · ${state.helper.queued} helper waiting`, color: 'yellow' });
   }
   if (!scroll.follow) {
     footerStatus.push({ text: '  · scrolled up — PgDn for newest', color: 'yellow' });

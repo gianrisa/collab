@@ -24,6 +24,7 @@ function makeEngine(
   limit = 6,
   cwd = PROJECT_DIR,
   requestDisplayDelayMs?: number,
+  helperConnector?: FakeConnector,
 ): DiscussionEngine {
   return new DiscussionEngine({
     config: {
@@ -34,6 +35,7 @@ function makeEngine(
     connectors: new Map(connectors.map((c) => [c.name, c])),
     store: null,
     requestDisplayDelayMs,
+    createHelperConnector: helperConnector ? () => helperConnector : undefined,
     createConnector: () => {
       throw new Error('unexpected');
     },
@@ -152,6 +154,7 @@ test('ui: approval bar shows the full command and accepts y/n only via the bar',
   assert.match(out, /alpha wants to run: cargo test --workspace/);
   assert.match(out, /\[y\]es \/ \[n\]o/);
   assert.match(out, /type y or n, then Enter/);
+  assert.match(out, /other text continues/);
   assert.match(out, /Esc = interrupt/);
   await engine.answerApproval(true);
   await run;
@@ -971,4 +974,48 @@ test('ui: Enter on a line of only spaces clears it and its request binding', asy
   } finally {
     ui.unmount();
   }
+});
+
+test('ui: helper replies, streaming, source labels and footer appear separately from the main models', async () => {
+  let releaseMain!: () => void;
+  let releaseHelper!: () => void;
+  const a = new FakeConnector('alpha', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'MAIN' });
+      releaseMain = () => {
+        emit({ type: 'text_delta', text: ' done\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+  ]);
+  const helper = new FakeConnector('helper', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'HELPER' });
+      releaseHelper = () => {
+        emit({ type: 'text_delta', text: ' done' });
+        resolve({ reason: 'completed' });
+      };
+    },
+  ]);
+  const engine = makeEngine([a], 6, PROJECT_DIR, 0, helper);
+  const run = engine.submit('start');
+  await waitFor(() => !!releaseMain, 'main turn did not start');
+  await engine.submit('how far?');
+  await waitFor(() => !!releaseHelper && engine.getState().helper.streaming === 'HELPER');
+
+  let out = render(engine);
+  assert.match(out, /you → helper\s+how far\?/);
+  assert.match(out, /alpha\s+MAIN▌/);
+  assert.match(out, /helper\s+HELPER▌/);
+  assert.match(out, /helper working/);
+  assert.match(out, /Message the helper \(main discussion keeps running\)…/);
+
+  releaseHelper();
+  await waitFor(() => engine.getState().helper.status === 'idle');
+  out = render(engine);
+  assert.match(out, /helper\s+HELPER done/);
+  releaseMain();
+  await run;
+  out = render(engine);
+  assert.match(out, /alpha\s+MAIN done\s+· agree/);
 });
