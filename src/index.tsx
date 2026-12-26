@@ -26,7 +26,7 @@ Keys:
   PgUp / PgDn     scroll the chat
   Ctrl+C twice    quit and stop agents collab started
 
-Commands: /help /models /on <name> /off <name> /limit <n> /continue /new /quit`;
+Commands: /help /models /on <name> /off <name> /limit <n> /continue /auto on|off /new /quit`;
 }
 
 function restoreTerminal(): void {

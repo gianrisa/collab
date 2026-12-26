@@ -788,7 +788,7 @@ test('/help lists the commands and /quit calls the quit handler', async () => {
   const engine = makeEngine([a], { onQuit: () => (quit += 1) });
   await engine.submit('/help');
   const help = infos(engine.getState()).find((e) => e.text.startsWith('Commands:'))!;
-  for (const cmd of ['/help', '/models', '/on', '/off', '/limit', '/continue', '/new', '/quit']) {
+  for (const cmd of ['/help', '/models', '/on', '/off', '/limit', '/continue', '/auto', '/new', '/quit']) {
     assert.ok(help.text.includes(cmd), `help missing ${cmd}`);
   }
   await engine.submit('/quit');
@@ -941,5 +941,89 @@ test('a model unavailable after a failed restart gets intro and full transcript 
   assert.match(prompt, /\[owner\]: @a back/);
   assert.ok(
     state.entries.some((e) => e.kind === 'assistant' && e.model === 'a' && e.text === 'a back'),
+  );
+});
+
+test('/auto on approves tool requests automatically and /auto off returns to manual y/n', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    connector.onApproval = (_id, allowed) => {
+      emit({ type: 'text_delta', text: allowed ? '\nran\n[AGREE]' : '\ndenied\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+    emit({ type: 'text_delta', text: 'need run' });
+    emit({ type: 'approval', approvalId: 'ap1', summary: 'run: echo hi' });
+  };
+  const a = new FakeConnector('a', [turn, turn]);
+  const engine = makeEngine([a]);
+  assert.equal(engine.getState().autoApprove, false);
+
+  await engine.submit('/auto on');
+  assert.equal(engine.getState().autoApprove, true);
+  assert.ok(infos(engine.getState()).some((e) => e.text.includes('Auto-approval is ON')));
+
+  await engine.submit('run it');
+  let state = engine.getState();
+  assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: true }]);
+  const autoEntry = state.entries.find((e) => e.kind === 'approval') as any;
+  assert.equal(autoEntry.decision, 'approved');
+  assert.equal(autoEntry.auto, true);
+  assert.equal(state.pendingApproval, null);
+  assert.ok(assistants(state).some((e) => e.text.includes('ran')));
+
+  await engine.submit('/auto off');
+  assert.equal(engine.getState().autoApprove, false);
+  const run2 = engine.submit('run again');
+  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  assert.equal(a.approvals.length, 1);
+  await engine.submit('y');
+  await run2;
+  state = engine.getState();
+  assert.equal(a.approvals.length, 2);
+  assert.equal(a.approvals[1].allowed, true);
+  const manualEntry = state.entries.filter((e) => e.kind === 'approval').pop() as any;
+  assert.equal(manualEntry.decision, 'approved');
+  assert.ok(!manualEntry.auto);
+});
+
+test('/auto on never answers agent questions automatically', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({
+      type: 'question',
+      questionId: 'q1',
+      questions: [{ id: '0', question: 'Which?', options: [{ label: 'A' }] }],
+    });
+    connector.onQuestion = () => {
+      emit({ type: 'text_delta', text: 'got it\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('a', [turn]);
+  const engine = makeEngine([a]);
+  await engine.submit('/auto on');
+  const run = engine.submit('ask');
+  await waitFor(() => engine.getState().pendingQuestion?.model === 'a');
+  assert.equal(a.questions.length, 0);
+  await engine.submit('1');
+  await run;
+  assert.equal(a.questions.length, 1);
+  assert.equal(a.questions[0].answers[0].selected[0], 'A');
+});
+
+test('/auto reports status and /new turns auto-approval off', async () => {
+  const a = new FakeConnector('a', [reply('x\n[AGREE]')]);
+  const engine = makeEngine([a]);
+  await engine.submit('/auto');
+  assert.ok(infos(engine.getState()).some((e) => e.text.includes('Auto-approval is off')));
+  await engine.submit('/auto on');
+  await engine.submit('/auto on');
+  assert.ok(infos(engine.getState()).some((e) => e.text === 'Auto-approval is already on.'));
+  await engine.submit('nope');
+  assert.equal(engine.getState().autoApprove, true);
+
+  await engine.submit('/new');
+  const state = engine.getState();
+  assert.equal(state.autoApprove, false);
+  assert.ok(
+    infos(state).some((e) => e.text === 'Auto-approval is off; use /auto on to enable it.'),
   );
 });

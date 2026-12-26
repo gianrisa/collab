@@ -79,6 +79,8 @@ export interface ApprovalEntry extends BaseEntry {
   approvalId: string;
   summary: string;
   decision?: 'approved' | 'denied' | 'cancelled';
+  /** True when the approval was granted by /auto rather than the owner. */
+  auto?: boolean;
 }
 
 export interface QuestionEntry extends BaseEntry {
@@ -185,6 +187,8 @@ export interface RoomState {
   pendingApproval: PendingApproval | null;
   pendingQuestion: PendingQuestion | null;
   queued: string[];
+  /** True while /auto on approves tool requests without asking. */
+  autoApprove: boolean;
   busy: boolean;
   active: boolean;
   turnStartedAt: number | null;

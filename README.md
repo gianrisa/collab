@@ -47,8 +47,12 @@ npm test            # build, then run the test suite against scripted fake model
   discussion.
 - **Approvals.** When Claude Code asks for permission, the request waits for `y` or `n`,
   then Enter. Actions it doesn't ask about, such as those covered by allow rules in your
-  Claude settings, run without a prompt. `dsh` never asks. Text you type while a discussion
-  is running is queued and delivered after the current turn.
+  Claude settings, run without a prompt. If you don't want to answer every request, `/auto on`
+  approves tool requests automatically (off by default); the chat shows a warning and marks each
+  action `(auto-approved)`, the status bar shows `AUTO-APPROVE ON`, and `/auto off` restores
+  manual approval. Auto-approval never answers agent questions, and `/new` turns it off.
+  `dsh` never asks. Text you type while a discussion is running is queued and delivered after
+  the current turn.
 - **Project instructions.** The nearest `AGENTS.md` (from the working folder up to the git
   root) is included in each model's introduction, so every model, including plain API models,
   follows the same project rules.
@@ -57,8 +61,8 @@ npm test            # build, then run the test suite against scripted fake model
 
 ### Commands
 
-`/help`, `/models` (status), `/on <name>`, `/off <name>`, `/limit <n>`, `/continue`, `/new`,
-`/quit`. Ctrl+C twice quits and stops the agents collab started.
+`/help`, `/models` (status), `/on <name>`, `/off <name>`, `/limit <n>`, `/continue`,
+`/auto on|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
 
 ## Models
 

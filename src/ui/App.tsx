@@ -178,7 +178,9 @@ function entryLines(state: RoomState, entry: ChatEntry, width: number, labelWidt
       if (!entry.decision) return [];
       const suffix =
         entry.decision === 'approved'
-          ? ' (approved)'
+          ? entry.auto
+            ? ' (auto-approved)'
+            : ' (approved)'
           : entry.decision === 'denied'
             ? ' (denied)'
             : ' (cancelled)';
@@ -407,6 +409,9 @@ export function App({ engine }: AppProps): React.ReactElement {
     if (m.enabled && m.type === 'dsh') {
       footerStatus.push({ text: `  · ${m.name} (no approvals)`, color: 'yellow' });
     }
+  }
+  if (state.autoApprove) {
+    footerStatus.push({ text: '  · AUTO-APPROVE ON', color: 'red', bold: true });
   }
   if (state.queued.length > 0) {
     footerStatus.push({ text: `  · ${state.queued.length} queued`, color: 'yellow' });

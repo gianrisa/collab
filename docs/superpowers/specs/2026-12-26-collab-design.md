@@ -89,16 +89,21 @@ chat. It cannot approve anything or override the room rules.
 - PgUp/PgDn scroll; new text does not pull the view down while scrolled up.
 - Approving takes `y` then Enter, rejecting `n` then Enter (Proposed), so starting a message with
   "yes, but..." cannot approve by accident. Any other text is queued as a message. No timeout: it waits. The full command is shown; for file edits, a preview of the
-  actual change, capped in length with a note of how much is hidden, never only the path. No "always allow" in version 1.
+  actual change, capped in length with a note of how much is hidden, never only the path.
+  An explicit `/auto on` toggle (owner request, 2026-12-26) approves tool requests automatically
+  instead of waiting for `y`/`n` + Enter. It is off by default; enabling prints a warning in the
+  chat, every auto-approved action still appears in the chat marked `(auto-approved)`, and the
+  status bar shows `AUTO-APPROVE ON` while it is on. It applies to tool approvals only, never to
+  agent questions. `/auto off` restores manual approval.
 - Agent questions appear in the chat and are answered from the input line: an option number, or
   free text.
 - **Input precedence:** a pending question takes the next line typed. A pending approval takes only
   `y` or `n`; other text is queued. Requests are handled one at a time. Esc first rejects or cancels
   the pending request; Esc again interrupts the discussion.
-- `/new` starts fresh agent sessions, a new chat file, a full turn limit and the original order. The
-  old chat file is kept.
+- `/new` starts fresh agent sessions, a new chat file, a full turn limit, the original order and
+  auto-approval off. The old chat file is kept.
 - Commands: `/help`, `/models` (status), `/on <name>`, `/off <name>`, `/limit <n>`, `/continue`,
-  `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
+  `/auto on|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
 
 ## Adding models
 `~/.config/collab/config.json`; a default is created on first run with claude and deepseek.

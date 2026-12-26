@@ -87,6 +87,7 @@ const HELP_TEXT = [
   '  /off <name>      disable a model',
   '  /limit <n>       set the turn limit',
   '  /continue        grant another turn limit after "limit reached"',
+  '  /auto on|off     approve tool requests automatically (off by default)',
   '  /new             start a fresh room and fresh agent sessions',
   '  /quit            quit (stops started agents)',
   '',
@@ -149,6 +150,8 @@ export class DiscussionEngine {
   private turnToken = 0;
   private turnAssistantIds: string[] = [];
   private instructions: ProjectInstructions | null = null;
+  private autoApprove = false;
+  private autoApprovalInFlight = false;
 
   constructor(options: EngineOptions) {
     this.cwd = options.cwd;
@@ -211,6 +214,7 @@ export class DiscussionEngine {
       pendingApproval: this.pendingApproval(),
       pendingQuestion: this.pendingQuestion(),
       queued: [...this.queued],
+      autoApprove: this.autoApprove,
       busy: this.activeLoopPromise !== null,
       active: this.activeLoopPromise !== null,
       turnStartedAt: this.turnStartedAt,
@@ -388,6 +392,9 @@ export class DiscussionEngine {
       case '/continue':
         await this.commandContinue();
         return;
+      case '/auto':
+        await this.commandAuto(arg);
+        return;
       case '/new':
         await this.commandNew();
         return;
@@ -516,6 +523,7 @@ export class DiscussionEngine {
   }
 
   private async commandNew(): Promise<void> {
+    const wasAutoApprove = this.autoApprove;
     this.generation++;
     this.turnToken++;
     this.interruptRequested = false;
@@ -525,6 +533,8 @@ export class DiscussionEngine {
     this.queued = [];
     this.approvalQueue = [];
     this.questionQueue = [];
+    this.autoApprove = false;
+    this.autoApprovalInFlight = false;
     this.turnStartedAt = null;
     this.ownerMessageCount = 0;
     this.baseLimit = this.configuredLimit;
@@ -551,12 +561,47 @@ export class DiscussionEngine {
     if (this.storeFactory) this.store = this.storeFactory(this.sessionId);
     else if (this.store instanceof Storage) this.store = new Storage(this.sessionId, this.store.dir);
     this.addInfo('New room started.');
+    if (wasAutoApprove) this.addInfo('Auto-approval is off; use /auto on to enable it.');
     this.loadInstructions();
     this.addDshWarnings();
     this.emitChange();
   }
 
   // ── starting/stopping discussions ──
+
+  private async commandAuto(arg: string): Promise<void> {
+    const value = arg.toLowerCase();
+    if (!value) {
+      this.addInfo(
+        `Auto-approval is ${this.autoApprove ? 'on' : 'off'}. Usage: /auto on or /auto off.`,
+      );
+      return;
+    }
+    if (value === 'on') {
+      if (this.autoApprove) {
+        this.addInfo('Auto-approval is already on.');
+        return;
+      }
+      this.autoApprove = true;
+      this.addInfo(
+        'Auto-approval is ON: tool requests will be approved automatically, without asking. Type /auto off to stop.',
+      );
+      this.emitChange();
+      this.maybeAutoApprove();
+      return;
+    }
+    if (value === 'off') {
+      if (!this.autoApprove) {
+        this.addInfo('Auto-approval is already off.');
+        return;
+      }
+      this.autoApprove = false;
+      this.addInfo('Auto-approval is off: tool requests wait for y or n, then Enter.');
+      this.emitChange();
+      return;
+    }
+    this.addInfo('Usage: /auto on or /auto off');
+  }
 
   private async startFromOwnerText(text: string): Promise<void> {
     if (!this.startDiscussionState(text)) return;
@@ -926,6 +971,7 @@ export class DiscussionEngine {
           entryId: entry.id,
         });
         this.emitChange();
+        this.maybeAutoApprove();
         return;
       }
       case 'question': {
@@ -1074,6 +1120,22 @@ export class DiscussionEngine {
       }
     }
     this.emitChange();
+  }
+
+  /** Approve queued tool requests automatically while /auto is on. */
+  private maybeAutoApprove(): void {
+    if (!this.autoApprove || this.autoApprovalInFlight) return;
+    const item = this.approvalQueue[0];
+    if (!item) return;
+    const entry = this.findApprovalEntry(item.entryId);
+    if (entry) entry.auto = true;
+    this.autoApprovalInFlight = true;
+    void this.answerApproval(true)
+      .catch(() => undefined)
+      .finally(() => {
+        this.autoApprovalInFlight = false;
+        this.maybeAutoApprove();
+      });
   }
 
   async answerQuestion(line: string): Promise<void> {

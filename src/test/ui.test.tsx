@@ -233,3 +233,27 @@ test('ui: dsh shows a warning when enabled and a persistent no-approvals status 
     .entries.filter((e) => e.kind === 'info' && e.text.includes('no approval prompts'));
   assert.equal(warnings.length, 2);
 });
+
+test('ui: shows the auto-approve marker and marks auto-approved actions', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    connector.onApproval = () => {
+      emit({ type: 'text_delta', text: 'done\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+    emit({ type: 'approval', approvalId: 'ap1', summary: 'run: echo hi' });
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  let out = render(engine);
+  assert.ok(!/AUTO-APPROVE ON/.test(out));
+  await engine.submit('/auto on');
+  out = render(engine);
+  assert.match(out, /AUTO-APPROVE ON/);
+  await engine.submit('go');
+  out = render(engine);
+  assert.match(out, /alpha wants to run: echo hi \(auto-approved\)/);
+  assert.ok(!/\[y\]es \/ \[n\]o/.test(out));
+  await engine.submit('/new');
+  out = render(engine);
+  assert.ok(!/AUTO-APPROVE ON/.test(out));
+});
