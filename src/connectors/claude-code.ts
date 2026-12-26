@@ -273,6 +273,7 @@ export class ClaudeCodeConnector implements Connector {
               this.currentTurn.emit({
                 type: 'tool',
                 summary: summarizeTool(String(block.name ?? 'tool'), block.input),
+                toolUseId: id || undefined,
               });
             }
           }
@@ -413,6 +414,8 @@ export class ClaudeCodeConnector implements Connector {
       type: 'approval',
       approvalId: requestId,
       summary: summarizeApproval(toolName, input),
+      toolUseId:
+        typeof req.tool_use_id === 'string' && req.tool_use_id ? req.tool_use_id : undefined,
     });
   }
 

@@ -9,6 +9,7 @@ import type {
   ModelState,
   QuestionEntry,
   RoomState,
+  ToolEntry,
 } from '../types.js';
 import { displayWidth, expandTabs, formatDuration, takeByWidth } from '../util.js';
 
@@ -148,6 +149,92 @@ function toolLines(model: string, summary: string, width: number): VisualLine[] 
   ).map((line) => line.map((s) => ({ ...s })));
 }
 
+type ActionCategory = 'command' | 'edit' | 'read' | 'search' | 'other';
+
+const ACTION_LABELS: Record<ActionCategory, [string, string]> = {
+  command: ['command', 'commands'],
+  edit: ['edit', 'edits'],
+  read: ['read', 'reads'],
+  search: ['search', 'searches'],
+  other: ['tool', 'tools'],
+};
+
+const ACTION_ORDER: ActionCategory[] = ['command', 'edit', 'read', 'search', 'other'];
+
+function summaryFirstLine(summary: string): string {
+  return String(summary ?? '').split(/\r?\n/)[0].trim();
+}
+
+function actionCategory(summary: string): ActionCategory {
+  const head = summaryFirstLine(summary);
+  if (/^run:/i.test(head)) return 'command';
+  if (/^(edit|write|multiedit|notebookedit|apply_patch|patch|create|str_replace)\b/i.test(head)) {
+    return 'edit';
+  }
+  if (/^read\b/i.test(head)) return 'read';
+  if (/^(glob|grep|search|webfetch|websearch|find)\b/i.test(head)) return 'search';
+  return 'other';
+}
+
+function toolLinkKey(model: string, toolUseId: string): string {
+  return `${model}\u0000${toolUseId}`;
+}
+
+/** Every tool-use id that has an approval entry. The approval entry represents
+ *  that action, so the matching tool entry is hidden while folded: a pending
+ *  or denied call must not be counted as something that ran. */
+function linkedToolKeys(entries: ChatEntry[]): Set<string> {
+  const keys = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind === 'approval' && entry.toolUseId) {
+      keys.add(toolLinkKey(entry.model, entry.toolUseId));
+    }
+  }
+  return keys;
+}
+
+function isLinkedTool(entry: ChatEntry, linked: Set<string>): boolean {
+  return (
+    entry.kind === 'tool' &&
+    Boolean(entry.toolUseId && linked.has(toolLinkKey(entry.model, entry.toolUseId)))
+  );
+}
+
+/** Tool calls and approved (or auto-approved) requests fold into a one-line
+ *  per-model summary unless details are shown. Errors, denials, cancellations
+ *  and pending requests never fold; linked tool calls are represented by their
+ *  approval entry. */
+function isCompactFoldable(
+  entry: ChatEntry,
+  linked: Set<string>,
+): entry is ToolEntry | ApprovalEntry {
+  if (entry.kind === 'tool') return !isLinkedTool(entry, linked);
+  if (entry.kind === 'approval') return entry.decision === 'approved';
+  return false;
+}
+
+/** True when Ctrl+O has anything to show or hide. */
+function hasCollapsible(entries: ChatEntry[]): boolean {
+  return entries.some(
+    (e) => e.kind === 'tool' || (e.kind === 'approval' && e.decision === 'approved'),
+  );
+}
+
+function foldedLines(
+  model: string,
+  group: (ToolEntry | ApprovalEntry)[],
+  width: number,
+): VisualLine[] {
+  const counts: Record<ActionCategory, number> = { command: 0, edit: 0, read: 0, search: 0, other: 0 };
+  for (const entry of group) counts[actionCategory(entry.summary)] += 1;
+  const parts = ACTION_ORDER.filter((c) => counts[c] > 0).map((c) => {
+    const n = counts[c];
+    const [one, many] = ACTION_LABELS[c];
+    return `${n} ${n === 1 ? one : many}`;
+  });
+  return toolLines(model, `${model}: ${parts.join(', ')}`, width);
+}
+
 function questionLines(entry: QuestionEntry, width: number): VisualLine[] {
   const header = entry.question.header ? `[${entry.question.header}] ` : '';
   const num = entry.total > 1 ? ` (${entry.index + 1}/${entry.total})` : '';
@@ -278,6 +365,7 @@ export function App({ engine }: AppProps): React.ReactElement {
   const [cursor, setCursor] = useState(0);
   const [scroll, setScroll] = useState<{ follow: boolean; top: number }>({ follow: true, top: 0 });
   const [approvalScroll, setApprovalScroll] = useState(0);
+  const [showDetails, setShowDetails] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [ctrlCWarn, setCtrlCWarn] = useState(false);
   const ctrlCTimer = useRef<NodeJS.Timeout | null>(null);
@@ -404,8 +492,37 @@ export function App({ engine }: AppProps): React.ReactElement {
       lines.push([{ text: '  Ask a question, or mention models with @name.', color: 'gray', dim: true }]);
       lines.push([{ text: `  cwd: ${state.cwd}`, color: 'gray', dim: true }]);
     }
-    for (const entry of state.entries) {
-      lines.push(...entryLines(state, entry, innerWidth, labelWidth));
+    const linked = linkedToolKeys(state.entries);
+    let i = 0;
+    while (i < state.entries.length) {
+      const entry = state.entries[i];
+      if (showDetails) {
+        lines.push(...entryLines(state, entry, innerWidth, labelWidth));
+        i++;
+        continue;
+      }
+      if (isLinkedTool(entry, linked)) {
+        i++;
+        continue;
+      }
+      if (!isCompactFoldable(entry, linked)) {
+        lines.push(...entryLines(state, entry, innerWidth, labelWidth));
+        i++;
+        continue;
+      }
+      const model = entry.model;
+      const group: (ToolEntry | ApprovalEntry)[] = [];
+      while (i < state.entries.length) {
+        const next = state.entries[i];
+        if (isLinkedTool(next, linked)) {
+          i++;
+          continue;
+        }
+        if (!isCompactFoldable(next, linked) || next.model !== model) break;
+        group.push(next);
+        i++;
+      }
+      lines.push(...foldedLines(model, group, innerWidth));
     }
     if (state.streaming) {
       const label = state.streaming.model.padEnd(labelWidth);
@@ -420,7 +537,7 @@ export function App({ engine }: AppProps): React.ReactElement {
       lines.push(...sLines);
     }
     return lines;
-  }, [state.entries, state.streaming, state.models, innerWidth, labelWidth, state.cwd]);
+  }, [state.entries, state.streaming, state.models, innerWidth, labelWidth, state.cwd, showDetails]);
 
   totalLinesRef.current = chatLines.length;
   const maxTop = Math.max(0, chatLines.length - chatHeight);
@@ -499,6 +616,12 @@ export function App({ engine }: AppProps): React.ReactElement {
   if (state.autoApprove) {
     footerStatus.push({ text: '  · AUTO-APPROVE ON', color: 'red', bold: true });
   }
+  if (hasCollapsible(state.entries)) {
+    footerStatus.push({
+      text: showDetails ? '  · Ctrl+O: compact' : '  · Ctrl+O: details',
+      dim: true,
+    });
+  }
   if (state.queued.length > 0) {
     footerStatus.push({ text: `  · ${state.queued.length} queued`, color: 'yellow' });
   }
@@ -573,6 +696,10 @@ export function App({ engine }: AppProps): React.ReactElement {
     }
     if (key.escape) {
       void engine.interrupt();
+      return;
+    }
+    if (key.ctrl && rawInput === 'o') {
+      setShowDetails((v) => !v);
       return;
     }
     if (key.pageUp) {

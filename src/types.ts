@@ -60,6 +60,8 @@ export interface ToolEntry extends BaseEntry {
   kind: 'tool';
   model: string;
   summary: string;
+  /** Connector id linking this call to its approval request, when there is one. */
+  toolUseId?: string;
 }
 
 export interface InfoEntry extends BaseEntry {
@@ -78,6 +80,8 @@ export interface ApprovalEntry extends BaseEntry {
   model: string;
   approvalId: string;
   summary: string;
+  /** Connector id of the tool call this request approves, when known. */
+  toolUseId?: string;
   decision?: 'approved' | 'denied' | 'cancelled';
   /** True when the approval was granted by /auto rather than the owner. */
   auto?: boolean;
@@ -123,9 +127,9 @@ export interface TurnRequest {
 
 export type AgentEvent =
   | { type: 'text_delta'; text: string }
-  | { type: 'tool'; summary: string }
+  | { type: 'tool'; summary: string; toolUseId?: string }
   | { type: 'tool_error'; text: string }
-  | { type: 'approval'; approvalId: string; summary: string }
+  | { type: 'approval'; approvalId: string; summary: string; toolUseId?: string }
   | { type: 'question'; questionId: string; questions: Question[] }
   | { type: 'question_cancelled'; questionId: string };
 

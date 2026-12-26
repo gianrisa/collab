@@ -158,8 +158,10 @@ test('claude-code: can_use_tool approval allow sends updatedInput and continues 
     );
     const tool = events.find((e) => e.type === 'tool') as any;
     assert.equal(tool.summary, 'run: cargo test');
+    assert.equal(tool.toolUseId, 'call_1');
     const approval = events.find((e) => e.type === 'approval') as any;
     assert.equal(approval.summary, 'run: cargo test');
+    assert.equal(approval.toolUseId, 'call_1');
     await connector.answerApproval('req-1', true);
     const outcome = await pending;
     assert.equal(outcome.reason, 'completed');

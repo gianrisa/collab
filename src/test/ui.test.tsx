@@ -7,7 +7,7 @@ import React from 'react';
 import { render as renderInk, renderToString } from 'ink';
 import { DiscussionEngine } from '../discussion.js';
 import { App } from '../ui/App.js';
-import { displayWidth } from '../util.js';
+import { displayWidth, summarizeApproval, summarizeTool } from '../util.js';
 import { FakeConnector, modelConfig, reply, waitFor, type TurnHandler } from './helpers.js';
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -149,7 +149,8 @@ test('ui: approval bar shows the full command and accepts y/n only via the bar',
   await engine.answerApproval(true);
   await run;
   out = render(engine);
-  assert.match(out, /alpha wants to run: cargo test --workspace \(approved\)/);
+  assert.match(out, /alpha: 1 command/);
+  assert.ok(!/alpha wants to run: cargo test --workspace \(approved\)/.test(out));
   assert.match(out, /ran it/);
   assert.ok(engine.getState().entries.some((e) => e.kind === 'approval' && e.decision === 'approved'));
 });
@@ -299,11 +300,217 @@ test('ui: shows the auto-approve marker and marks auto-approved actions', async 
   assert.match(out, /AUTO-APPROVE ON/);
   await engine.submit('go');
   out = render(engine);
-  assert.match(out, /alpha wants to run: echo hi \(auto-approved\)/);
+  assert.match(out, /alpha: 1 command/);
+  assert.ok(!/alpha wants to run: echo hi \(auto-approved\)/.test(out));
   assert.ok(!/\[y\]es \/ \[n\]o/.test(out));
   await engine.submit('/new');
   out = render(engine);
   assert.ok(!/AUTO-APPROVE ON/.test(out));
+});
+
+test('ui: tool details are hidden by default, grouped per model, and Ctrl+O shows or hides them', async () => {
+  const editSummary = 'edit /project/a.ts\n-const answer = 1\n+const answer = 2';
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    let approved = 0;
+    connector.onApproval = () => {
+      approved += 1;
+      if (approved === 2) {
+        emit({ type: 'text_delta', text: 'done\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      }
+    };
+    emit({ type: 'tool', summary: 'run: echo hi', toolUseId: 'call-run' });
+    emit({
+      type: 'approval',
+      approvalId: 'ap1',
+      summary: 'run: echo hi',
+      toolUseId: 'call-run',
+    });
+    emit({
+      type: 'approval',
+      approvalId: 'ap2',
+      summary: editSummary,
+      toolUseId: 'call-edit',
+    });
+    emit({ type: 'tool', summary: 'edit /project/a.ts', toolUseId: 'call-edit' });
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  await engine.submit('/auto on');
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().entries.some((e) => e.kind === 'approval' && e.decision === 'approved') &&
+    engine.getState().entries.filter((e) => e.kind === 'approval' && e.decision === 'approved').length === 2);
+  await run;
+  const ui = renderInteractive(engine, 90, 30);
+  try {
+    await waitFor(() => ui.lastFrame().includes('done'));
+    let frame = ui.lastFrame();
+    assert.match(frame, /alpha: 1 command, 1 edit/);
+    assert.match(frame, /Ctrl\+O: details/);
+    assert.ok(!frame.includes('+const answer = 2'), 'edit preview is hidden by default');
+    assert.ok(!frame.includes('alpha wants to'), 'approved requests are folded by default');
+
+    const before = ui.frameCount();
+    ui.write('\x0f'); // Ctrl+O
+    await waitFor(() => ui.frameCount() > before && ui.lastFrame().includes('+const answer = 2'));
+    frame = ui.lastFrame();
+    assert.match(frame, /Ctrl\+O: compact/);
+    assert.match(frame, /alpha wants to run: echo hi \(auto-approved\)/);
+    assert.match(frame, /alpha wants to edit \/project\/a\.ts/);
+    assert.match(frame, /⚙ edit \/project\/a\.ts/);
+
+    const before2 = ui.frameCount();
+    ui.write('\x0f'); // Ctrl+O again
+    await waitFor(() => ui.frameCount() > before2 && !ui.lastFrame().includes('+const answer = 2'));
+    frame = ui.lastFrame();
+    assert.match(frame, /alpha: 1 command, 1 edit/);
+    assert.match(frame, /Ctrl\+O: details/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('ui: denials and tool errors stay visible when details are hidden', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'tool', summary: 'run: rm -rf /tmp/x', toolUseId: 'call-deny' });
+    emit({
+      type: 'approval',
+      approvalId: 'ap-deny',
+      summary: 'run: rm -rf /tmp/x',
+      toolUseId: 'call-deny',
+    });
+    connector.onApproval = () => {
+      emit({ type: 'tool_error', text: 'permission denied' });
+      emit({ type: 'text_delta', text: 'stopped\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingApproval?.id === 'ap-deny');
+  const pendingOut = render(engine);
+  assert.ok(!/alpha: 1 command/.test(pendingOut), 'a pending action is not counted as run');
+  await engine.answerApproval(false);
+  await run;
+  const out = render(engine);
+  assert.match(out, /alpha wants to run: rm -rf \/tmp\/x \(denied\)/);
+  assert.match(out, /! alpha: permission denied/);
+  assert.ok(!/alpha: 1 command/.test(out), 'a denied action is not folded as if it ran');
+});
+
+test('ui: folded counts pair a multi-line command with its approval by tool-use id', async () => {
+  const input = { command: 'echo one\necho two' };
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    connector.onApproval = () => {
+      emit({ type: 'text_delta', text: 'done\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+    emit({ type: 'tool', summary: summarizeTool('Bash', input), toolUseId: 'call-multi' });
+    emit({
+      type: 'approval',
+      approvalId: 'ap-multi',
+      summary: summarizeApproval('Bash', input),
+      toolUseId: 'call-multi',
+    });
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  await engine.submit('/auto on');
+  await engine.submit('go');
+  const out = render(engine);
+  assert.match(out, /alpha: 1 command/);
+  assert.ok(!/2 commands/.test(out));
+});
+
+test('ui: a command longer than the tool summary limit counts once', async () => {
+  const input = { command: `echo ${'x'.repeat(400)}` };
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    connector.onApproval = () => {
+      emit({ type: 'text_delta', text: 'done\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+    emit({ type: 'tool', summary: summarizeTool('Bash', input), toolUseId: 'call-long' });
+    emit({
+      type: 'approval',
+      approvalId: 'ap-long-cmd',
+      summary: summarizeApproval('Bash', input),
+      toolUseId: 'call-long',
+    });
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  await engine.submit('/auto on');
+  await engine.submit('go');
+  const out = render(engine);
+  assert.match(out, /alpha: 1 command/);
+  assert.ok(!/2 commands/.test(out));
+});
+
+test('ui: two commands requested together count as two, not four', async () => {
+  const first = { command: 'echo a' };
+  const second = { command: 'echo b' };
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    let approved = 0;
+    connector.onApproval = () => {
+      approved += 1;
+      if (approved === 2) {
+        emit({ type: 'text_delta', text: 'done\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      }
+    };
+    emit({ type: 'tool', summary: summarizeTool('Bash', first), toolUseId: 'call-a' });
+    emit({ type: 'tool', summary: summarizeTool('Bash', second), toolUseId: 'call-b' });
+    emit({
+      type: 'approval',
+      approvalId: 'ap-a',
+      summary: summarizeApproval('Bash', first),
+      toolUseId: 'call-a',
+    });
+    emit({
+      type: 'approval',
+      approvalId: 'ap-b',
+      summary: summarizeApproval('Bash', second),
+      toolUseId: 'call-b',
+    });
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  await engine.submit('/auto on');
+  await engine.submit('go');
+  const out = render(engine);
+  assert.match(out, /alpha: 2 commands/);
+  assert.ok(!/4 commands/.test(out));
+});
+
+test('ui: three commands in a row fold into one line', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    let approved = 0;
+    connector.onApproval = () => {
+      approved += 1;
+      if (approved === 3) {
+        emit({ type: 'text_delta', text: 'done\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      }
+    };
+    for (let n = 1; n <= 3; n++) {
+      const input = { command: `echo step${n}` };
+      emit({ type: 'tool', summary: summarizeTool('Bash', input), toolUseId: `call-${n}` });
+      emit({
+        type: 'approval',
+        approvalId: `ap-${n}`,
+        summary: summarizeApproval('Bash', input),
+        toolUseId: `call-${n}`,
+      });
+    }
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  await engine.submit('/auto on');
+  await engine.submit('go');
+  const out = render(engine);
+  assert.match(out, /alpha: 3 commands/);
+  assert.ok(!out.includes('alpha: 1 command'), 'rows must not split at hidden tool calls');
 });
 
 test('ui: a long approval scrolls inside its panel and keeps the y/n prompt visible', async () => {

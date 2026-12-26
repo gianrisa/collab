@@ -24,6 +24,7 @@ Keys:
   y / n + Enter   approve or deny a pending tool request (y or n, then Enter)
   Esc             first cancel a pending request; again interrupts the discussion
   ↑ / ↓, PgUp / PgDn  scroll the chat (or a long approval)
+  Ctrl+O          show or hide tool call and approval details
   Ctrl+C twice    quit and stop agents collab started
 
 Commands: /help /models /on <name> /off <name> /limit <n> /continue /auto on|off /new /quit`;

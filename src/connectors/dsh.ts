@@ -299,7 +299,12 @@ export class DshConnector implements Connector {
       }
       const approvalId = `dsh-${++this.exchangeApprovalCounter}`;
       this.pendingApprovals.set(approvalId, { rpcId: msg.id });
-      this.currentTurn?.emit({ type: 'approval', approvalId, summary });
+      this.currentTurn?.emit({
+        type: 'approval',
+        approvalId,
+        summary,
+        toolUseId: p.callId !== undefined ? String(p.callId) : undefined,
+      });
       return;
     }
     if (msg.method === 'user-question/ask') {
@@ -382,7 +387,11 @@ export class DshConnector implements Connector {
         }
         this.lastCallSummary = summary;
         this.lastApprovalSummary = approvalSummary;
-        this.currentTurn?.emit({ type: 'tool', summary });
+        this.currentTurn?.emit({
+          type: 'tool',
+          summary,
+          toolUseId: d.callId !== undefined ? String(d.callId) : undefined,
+        });
         return;
       }
       case 'tool/result': {

@@ -123,9 +123,11 @@ test('dsh: approval/request is shown with the tool command and answered with all
     await waitFor(() => firstEvents.some((e) => e.type === 'approval'));
     const tool = firstEvents.find((e) => e.type === 'tool') as any;
     assert.equal(tool.summary, 'run: touch approval-probe.txt');
+    assert.equal(tool.toolUseId, 'call-ap');
     const approval = firstEvents.find((e) => e.type === 'approval') as any;
     assert.equal(approval.approvalId, 'dsh-1');
     assert.equal(approval.summary, 'run: touch approval-probe.txt (requires write access)');
+    assert.equal(approval.toolUseId, 'call-ap');
     await connector.answerApproval('dsh-1', true);
     assert.equal((await first).reason, 'completed');
     assert.equal(

@@ -6,7 +6,9 @@ One terminal chat room where you and every AI model talk together.
 with several agent models at once. Models see the same conversation, discuss among themselves,
 and keep their real abilities — reading, editing and running commands — with your approval
 (except `dsh`, which never asks).
-Every message, tool call, approval and error is shown in the chat.
+Every message, tool call, approval and error is shown in the chat. Tool calls and approved
+requests are folded into one short line per model (for example `alpha: 2 commands, 1 edit`)
+to keep the chat readable; errors, denials and pending requests always stay in full.
 
 > **Status: early v0.1.** The design is settled and the core is implemented and tested with
 > scripted fake models, but a full v1 review is still pending and the connectors have not seen
@@ -57,7 +59,8 @@ npm test            # build, then run the test suite against scripted fake model
   discussion is running is queued and delivered after the current turn.
 - **Keys.** `↑`/`↓` scroll the chat three lines; `PgUp`/`PgDn` scroll a page. When the view is
   scrolled up, the footer shows `scrolled up — PgDn for newest`. While a long approval is open,
-  the same keys scroll the approval instead.
+  the same keys scroll the approval instead. `Ctrl+O` shows or hides tool call and approval
+  details; the footer shows `Ctrl+O: details` while folded and `Ctrl+O: compact` while shown.
 - **Project instructions.** The nearest `AGENTS.md` (from the working folder up to the git
   root) is included in each model's introduction, so every model, including plain API models,
   follows the same project rules.

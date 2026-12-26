@@ -98,6 +98,7 @@ const HELP_TEXT = [
   '  y + Enter / n + Enter  approve or deny a pending tool request',
   '  Esc              first cancel a pending request, then interrupt the speaker and stop the discussion',
   '  ↑/↓, PgUp/PgDn   scroll the chat (or a long approval)',
+  '  Ctrl+O           show or hide tool call and approval details',
   '  Ctrl+C twice     quit and stop agents',
 ].join('\n');
 
@@ -954,7 +955,12 @@ export class DiscussionEngine {
       }
       case 'tool': {
         this.finalizeIntermediateText(model);
-        this.addEntry<ToolEntry>({ kind: 'tool', model: model.name, summary: ev.summary });
+        this.addEntry<ToolEntry>({
+          kind: 'tool',
+          model: model.name,
+          summary: ev.summary,
+          toolUseId: ev.toolUseId,
+        });
         return;
       }
       case 'tool_error': {
@@ -967,6 +973,7 @@ export class DiscussionEngine {
           model: model.name,
           approvalId: ev.approvalId,
           summary: ev.summary,
+          toolUseId: ev.toolUseId,
         });
         this.approvalQueue.push({
           id: ev.approvalId,
