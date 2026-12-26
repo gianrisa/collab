@@ -59,11 +59,6 @@ Summary of commits since the initial commit (all dated 2026-12-26), newest first
      (auto-approved); status bar shows AUTO-APPROVE ON.
    - Agent questions are never auto-answered; /new turns auto-approval off.
 
-Push status
------------
-Items 1-4 (384b7c5, 9ce8ada, 2640a9a, f7b70b1) exist only in local main.
-Items 5-8 (24b74c0, 9014e77, f6389ee, e803a70) are already on origin/main.
-
 Overall feature highlights
 --------------------------
 - Auto-approval: /auto on|off and the narrower /auto edits mode.
