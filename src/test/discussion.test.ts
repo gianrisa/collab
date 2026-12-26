@@ -57,6 +57,38 @@ function errors(state: RoomState): ErrorEntry[] {
   return state.entries.filter((e): e is ErrorEntry => e.kind === 'error');
 }
 
+function addApproval(
+  engine: DiscussionEngine,
+  source: 'main' | 'helper',
+  model: string,
+  connector: FakeConnector,
+  approvalId: string,
+  summary: string,
+  extra: { editPath?: string } = {},
+): void {
+  engine.handleRequestEvent(source, model, connector, {
+    type: 'approval',
+    approvalId,
+    summary,
+    ...extra,
+  });
+}
+
+function addQuestion(
+  engine: DiscussionEngine,
+  source: 'main' | 'helper',
+  model: string,
+  connector: FakeConnector,
+  questionId: string,
+  text: string,
+): void {
+  engine.handleRequestEvent(source, model, connector, {
+    type: 'question',
+    questionId,
+    questions: [{ id: '0', question: text, options: [{ label: 'Yes' }, { label: 'No' }] }],
+  });
+}
+
 test('agreement: models discuss until every latest reply is AGREE after the last CONTINUE', async () => {
   const a = new FakeConnector('a', [reply('first thought\n[CONTINUE]'), reply('agreed\n[AGREE]')]);
   const b = new FakeConnector('b', [reply('I see it too\n[AGREE]')]);
@@ -597,7 +629,7 @@ test('/status shows current speaker, elapsed time, last action and waiting reque
   const a = new FakeConnector('a', [turn, reply('handled\n[AGREE]')]);
   const engine = makeEngine([a], { clock: () => now });
   const run = engine.submit('go');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: npm test');
   now = 4000;
   await engine.submit('/status');
   let text = infos(engine.getState())
@@ -670,7 +702,7 @@ test('Esc first denies a pending approval without interrupting; a second Esc int
   const engine = makeEngine([a, b]);
 
   const run = engine.submit('do it');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1', 'approval not shown');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: rm -rf x', 'approval not shown');
   let state = engine.getState();
   assert.equal(state.pendingApproval?.summary, 'run: rm -rf x');
   assert.ok(state.entries.some((e) => e.kind === 'approval' && e.model === 'a' && e.summary === 'run: rm -rf x'));
@@ -711,7 +743,7 @@ test('answerApproval approves and denies pending tool requests and records the d
   const engine = makeEngine([a, b], { turnLimit: 2 });
 
   const run = engine.submit('run echo');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo hi');
   await engine.answerApproval(true);
   await run;
   let state = engine.getState();
@@ -725,7 +757,7 @@ test('answerApproval approves and denies pending tool requests and records the d
 
   // Second discussion: deny.
   const run2 = engine.submit('run echo again');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo hi');
   await engine.answerApproval(false);
   await run2;
   state = engine.getState();
@@ -751,11 +783,11 @@ test('pending approvals consume y/n through the input line; other text is queued
   const a = new FakeConnector('a', [turn, reply('queued handled\n[AGREE]')]);
   const engine = makeEngine([a]);
   const run = engine.submit('first');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo hi');
 
   await engine.submit('yes please');
   let state = engine.getState();
-  assert.equal(state.pendingApproval?.id, 'ap1');
+  assert.equal(state.pendingApproval?.id, 'req-1');
   assert.deepEqual(state.queued, ['yes please']);
   assert.equal(a.approvals.length, 0);
 
@@ -780,7 +812,7 @@ test('typing n then Enter denies a pending approval', async () => {
   const a = new FakeConnector('a', [turn]);
   const engine = makeEngine([a]);
   const run = engine.submit('go');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: rm -rf x');
   await engine.submit('n');
   await run;
   assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: false }]);
@@ -1293,7 +1325,7 @@ test('/auto on approves tool requests automatically and /auto off returns to man
   await engine.submit('/auto off');
   assert.equal(engine.getState().autoMode, 'off');
   const run2 = engine.submit('run again');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo hi');
   assert.equal(a.approvals.length, 1);
   await engine.submit('y');
   await run2;
@@ -1359,7 +1391,7 @@ test('/auto on typed while an approval is pending approves the waiting request',
   const a = new FakeConnector('a', [turn]);
   const engine = makeEngine([a]);
   const run = engine.submit('go');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo hi');
   assert.equal(engine.getState().autoMode, 'off');
 
   await engine.submit('/auto on');
@@ -1385,12 +1417,12 @@ test('commands still run while an approval is pending, and the approval stays wa
   const a = new FakeConnector('a', [turn]);
   const engine = makeEngine([a]);
   const run = engine.submit('go');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo hi');
 
   await engine.submit('/limit 9');
   let state = engine.getState();
   assert.equal(state.limit, 9);
-  assert.equal(state.pendingApproval?.id, 'ap1');
+  assert.equal(state.pendingApproval?.id, 'req-1');
   assert.equal(state.queued.length, 0);
   assert.equal(a.approvals.length, 0);
 
@@ -1426,22 +1458,26 @@ test('/auto edits approves project edits, asks for the rest, and resumes after a
     assert.equal(engine.getState().autoMode, 'edits');
     const prompted = new Set<string>();
     engine.subscribe((s) => {
-      if (s.pendingApproval) prompted.add(s.pendingApproval.id);
+      if (s.pendingApproval) prompted.add(s.pendingApproval.summary);
     });
     const run = engine.submit('go');
-    await waitFor(() => engine.getState().pendingApproval?.id === 'cmd');
-    assert.deepEqual(a.approvals, [{ id: 'in1', allowed: true }]);
+    const cmdSummary = `edit ${path.join(cwd, 'a')}`;
+    await waitFor(() => engine.getState().pendingApproval?.summary === cmdSummary);
+    assert.deepEqual(a.approvals, [
+      { id: 'in1', allowed: true },
+      { id: 'in2', allowed: true },
+    ]);
     await engine.submit('n');
-    await waitFor(() => engine.getState().pendingApproval?.id === 'out');
+    await waitFor(() => engine.getState().pendingApproval?.summary === 'edit c');
     await engine.submit('n');
     await run;
     assert.deepEqual(a.approvals, [
       { id: 'in1', allowed: true },
-      { id: 'cmd', allowed: false },
       { id: 'in2', allowed: true },
+      { id: 'cmd', allowed: false },
       { id: 'out', allowed: false },
     ]);
-    assert.deepEqual([...prompted], ['cmd', 'out'], 'auto-approved edits never show a prompt');
+    assert.deepEqual([...prompted], [cmdSummary, 'edit c'], 'auto-approved edits never show a prompt');
     const autos = engine.getState().entries.filter((e) => e.kind === 'approval' && e.auto);
     assert.equal(autos.length, 2);
     await engine.submit('/new');
@@ -1456,4 +1492,332 @@ test('/auto edits is refused in the home folder', async () => {
   await engine.submit('/auto edits');
   assert.equal(engine.getState().autoMode, 'off');
   assert.ok(infos(engine.getState()).some((e) => e.text.includes('not available here')));
+});
+
+test('questions and approvals share one queue in order of arrival', async () => {
+  const a = new FakeConnector('a', []);
+  const engine = makeEngine([a]);
+  addApproval(engine, 'main', 'a', a, 'ap1', 'run: first');
+  addQuestion(engine, 'main', 'a', a, 'q1', 'second?');
+  let state = engine.getState();
+  assert.equal(state.pendingApproval?.summary, 'run: first');
+  assert.equal(state.pendingQuestion, null);
+  const firstId = state.pendingApproval!.id;
+  assert.match(firstId, /^req-/);
+  await engine.submit('y');
+  state = engine.getState();
+  assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: true }]);
+  assert.equal(state.pendingApproval, null);
+  assert.equal(state.pendingQuestion?.model, 'a');
+  await engine.submit('1');
+  state = engine.getState();
+  assert.equal(state.pendingQuestion, null);
+  assert.equal(a.questions.length, 1);
+  assert.equal(a.questions[0].id, 'q1');
+  assert.equal(a.questions[0].answers[0].selected[0], 'Yes');
+
+  // Reverse arrival: a question ahead of an approval stays first.
+  addQuestion(engine, 'main', 'a', a, 'q2', 'which?');
+  addApproval(engine, 'main', 'a', a, 'ap2', 'run: second');
+  state = engine.getState();
+  assert.equal(state.pendingApproval, null);
+  assert.equal(state.pendingQuestion?.model, 'a');
+  assert.notEqual(state.pendingQuestion?.requestId, firstId);
+  await engine.submit('2');
+  state = engine.getState();
+  assert.equal(state.pendingQuestion, null);
+  assert.equal(state.pendingApproval?.summary, 'run: second');
+  await engine.submit('n');
+  assert.deepEqual(a.approvals, [
+    { id: 'ap1', allowed: true },
+    { id: 'ap2', allowed: false },
+  ]);
+});
+
+test('request ids are unique in the room and the same connector id from two sessions does not mix', async () => {
+  const a = new FakeConnector('a', []);
+  const helper = new FakeConnector('helper', []);
+  const engine = makeEngine([a]);
+  addApproval(engine, 'helper', 'helper', helper, 'same', 'helper command');
+  addApproval(engine, 'main', 'a', a, 'same', 'main command');
+  let state = engine.getState();
+  assert.equal(state.pendingApproval?.model, 'helper');
+  assert.equal(state.pendingApproval?.source, 'helper');
+  const helperId = state.pendingApproval!.id;
+
+  await engine.submit('y');
+  state = engine.getState();
+  assert.deepEqual(helper.approvals, [{ id: 'same', allowed: true }]);
+  assert.deepEqual(a.approvals, []);
+  assert.equal(state.pendingApproval?.model, 'a');
+  assert.equal(state.pendingApproval?.source, 'main');
+  assert.notEqual(state.pendingApproval?.id, helperId);
+  assert.match(state.pendingApproval!.id, /^req-/);
+  await engine.submit('n');
+  assert.deepEqual(a.approvals, [{ id: 'same', allowed: false }]);
+
+  // Questions with the same connector id stay separate too: a cancel from one session leaves the other.
+  addQuestion(engine, 'helper', 'helper', helper, 'q', 'helper question?');
+  addQuestion(engine, 'main', 'a', a, 'q', 'main question?');
+  state = engine.getState();
+  assert.equal(state.pendingQuestion?.model, 'helper');
+  const helperQuestionId = state.pendingQuestion!.requestId;
+  engine.handleRequestEvent('helper', 'helper', helper, {
+    type: 'question_cancelled',
+    questionId: 'q',
+  });
+  state = engine.getState();
+  assert.equal(state.pendingQuestion?.model, 'a');
+  assert.notEqual(state.pendingQuestion?.requestId, helperQuestionId);
+  await engine.submit('1');
+  assert.equal(a.questions.length, 1);
+  assert.equal(a.questions[0].id, 'q');
+  assert.equal(helper.questions.length, 0);
+});
+
+test('a y/n or answer bound to a different or newly appeared request is not used', async () => {
+  const a = new FakeConnector('a', []);
+  const engine = makeEngine([a]);
+
+  // Typing started before any request was shown.
+  addApproval(engine, 'main', 'a', a, 'ap1', 'run: first');
+  const firstId = engine.getState().pendingApproval!.id;
+  assert.equal(engine.rejectStaleRequest('y', null), true);
+  let state = engine.getState();
+  assert.equal(state.pendingApproval?.id, firstId);
+  assert.equal(a.approvals.length, 0);
+  assert.ok(
+    infos(state).some((e) => e.text.includes('appeared after you started typing') && e.text.includes('not used')),
+  );
+  await engine.submit('y', null);
+  assert.equal(a.approvals.length, 0);
+
+  // A second approval is behind the first; resolving the first changes the request on screen.
+  addApproval(engine, 'main', 'a', a, 'ap2', 'run: second');
+  await engine.answerApproval(false, firstId);
+  const secondId = engine.getState().pendingApproval!.id;
+  assert.notEqual(secondId, firstId);
+  await engine.submit('y', firstId);
+  assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: false }]);
+  assert.equal(engine.getState().pendingApproval?.id, secondId);
+  assert.ok(
+    infos(engine.getState()).some(
+      (e) => e.text.includes('A different request is on screen now') && e.text.includes('y/n was not used'),
+    ),
+  );
+
+  // Other text typed during an approval is still allowed, and commands still run.
+  await engine.submit('why does it need this?', firstId);
+  assert.deepEqual(engine.getState().queued, ['why does it need this?']);
+  await engine.submit('/limit 9', firstId);
+  assert.equal(engine.getState().limit, 9);
+
+  // Once the approval is gone, a y bound to it is not used either.
+  await engine.answerApproval(false, secondId);
+  assert.equal(engine.rejectStaleRequest('y', secondId), true);
+  assert.ok(
+    infos(engine.getState()).some(
+      (e) => e.text.includes('no longer on screen') && e.text.includes('y/n was not used'),
+    ),
+  );
+  await engine.submit('y', secondId);
+  assert.deepEqual(engine.getState().queued, ['why does it need this?']);
+
+  // Question answers are tied the same way.
+  addQuestion(engine, 'main', 'a', a, 'q1', 'first question?');
+  const q1 = engine.getState().pendingQuestion!.requestId;
+  assert.equal(engine.rejectStaleRequest('my answer', null), true);
+  assert.ok(
+    infos(engine.getState()).some((e) => e.text.includes('appeared after you started typing')),
+  );
+  await engine.answerQuestion('1');
+  addQuestion(engine, 'main', 'a', a, 'q2', 'second question?');
+  const q2 = engine.getState().pendingQuestion!.requestId;
+  await engine.submit('my answer', q1);
+  assert.equal(a.questions.length, 1);
+  assert.equal(engine.getState().pendingQuestion?.requestId, q2);
+  await engine.submit('2', q2);
+  assert.equal(a.questions.length, 2);
+  assert.equal(a.questions[1].id, 'q2');
+  assert.equal(a.questions[1].answers[0].selected[0], 'No');
+});
+
+test('/auto on approves main requests behind a helper request and never approves the helper request', async () => {
+  const a = new FakeConnector('a', []);
+  const helper = new FakeConnector('helper', []);
+  const engine = makeEngine([a]);
+  addApproval(engine, 'helper', 'helper', helper, 'helper-ap', 'helper command');
+  addApproval(engine, 'main', 'a', a, 'main-ap', 'main command');
+  assert.equal(engine.getState().pendingApproval?.model, 'helper');
+  assert.equal(a.approvals.length, 0);
+
+  // Turning /auto on while both wait still approves the main request behind the helper one.
+  await engine.submit('/auto on');
+  await waitFor(() => a.approvals.length === 1);
+  let state = engine.getState();
+  assert.deepEqual(a.approvals, [{ id: 'main-ap', allowed: true }]);
+  assert.deepEqual(helper.approvals, []);
+  assert.equal(state.pendingApproval?.model, 'helper');
+  assert.equal(state.pendingApproval?.source, 'helper');
+  const entries = state.entries.filter((e) => e.kind === 'approval') as any[];
+  assert.equal(entries.find((e) => e.summary === 'main command')?.decision, 'approved');
+  assert.equal(entries.find((e) => e.summary === 'main command')?.auto, true);
+  assert.equal(entries.find((e) => e.summary === 'helper command')?.decision, undefined);
+
+  // Helper questions are never auto-answered either.
+  addQuestion(engine, 'helper', 'helper', helper, 'helper-q', 'helper question?');
+  state = engine.getState();
+  assert.equal(state.pendingQuestion, null, 'the helper approval is still ahead of the question');
+  await engine.submit('/new');
+});
+
+test('/auto edits never approves a helper edit and still approves a safe main edit behind it', async () => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'collab-helper-edits-'));
+  try {
+    const a = new FakeConnector('a', []);
+    const helper = new FakeConnector('helper', []);
+    const engine = makeEngine([a], { cwd });
+    await engine.submit('/auto edits');
+    addApproval(engine, 'helper', 'helper', helper, 'h-edit', 'edit helper file', {
+      editPath: path.join(cwd, 'h.txt'),
+    });
+    addApproval(engine, 'main', 'a', a, 'm-edit', 'edit main file', {
+      editPath: path.join(cwd, 'm.txt'),
+    });
+    await waitFor(() => a.approvals.length === 1);
+    const state = engine.getState();
+    assert.deepEqual(a.approvals, [{ id: 'm-edit', allowed: true }]);
+    assert.deepEqual(helper.approvals, []);
+    assert.equal(state.pendingApproval?.model, 'helper');
+    await engine.submit('/new');
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('ending a main turn keeps helper requests, and cancelling a helper request keeps main ones', async () => {
+  let release!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'working' });
+      release = () => {
+        emit({ type: 'text_delta', text: '\ndone\n[AGREE]' });
+        emit({ type: 'approval', approvalId: 'm-stale', summary: 'main stale request' });
+        resolve({ reason: 'completed' });
+      };
+    },
+  ]);
+  const helper = new FakeConnector('helper', []);
+  const engine = makeEngine([a]);
+  const run = engine.submit('go');
+  await waitFor(() => !!release, 'main turn did not start');
+  addApproval(engine, 'helper', 'helper', helper, 'h-ap', 'helper command');
+  assert.equal(engine.getState().pendingApproval?.model, 'helper');
+  release();
+  await run;
+  let state = engine.getState();
+  assert.equal(state.pendingApproval?.model, 'helper');
+  assert.equal(state.pendingApproval?.source, 'helper');
+  const helperEntry = state.entries.find(
+    (e) => e.kind === 'approval' && e.model === 'helper',
+  ) as any;
+  assert.equal(helperEntry.decision, undefined);
+  assert.equal(helper.approvals.length, 0);
+  const mainEntry = state.entries.find(
+    (e) => e.kind === 'approval' && e.summary === 'main stale request',
+  ) as any;
+  assert.equal(mainEntry?.decision, 'cancelled');
+
+  addApproval(engine, 'main', 'a', a, 'm-ap', 'main command');
+  engine.cancelRequestsForSource('helper');
+  state = engine.getState();
+  assert.equal(state.pendingApproval?.model, 'a');
+  assert.equal(state.pendingApproval?.summary, 'main command');
+  assert.equal(helperEntry.decision, 'cancelled');
+  assert.equal(a.approvals.length, 0);
+
+  addQuestion(engine, 'helper', 'helper', helper, 'h-q', 'helper question?');
+  addQuestion(engine, 'main', 'a', a, 'm-q', 'main question?');
+  engine.cancelRequestsForSource('helper');
+  state = engine.getState();
+  const questions = state.entries.filter((e) => e.kind === 'question') as any[];
+  assert.ok(questions.filter((e) => e.model === 'helper').every((e) => e.cancelled === true));
+  assert.ok(questions.filter((e) => e.model === 'a').every((e) => !e.cancelled));
+  assert.ok(infos(state).some((e) => e.text === 'Question cancelled.'));
+  await engine.answerApproval(false);
+  state = engine.getState();
+  assert.equal(state.pendingQuestion?.model, 'a');
+  assert.equal(state.pendingQuestion?.source, 'main');
+  await engine.submit('1');
+  assert.equal(a.questions.length, 1);
+  assert.equal(helper.questions.length, 0);
+});
+
+test('Esc cancels approvals and questions in arrival order before interrupting the speaker', async () => {
+  const turn: TurnHandler = ({ connector, emit }) => {
+    emit({ type: 'text_delta', text: 'working' });
+    emit({ type: 'approval', approvalId: 'ap1', summary: 'run: first' });
+    emit({
+      type: 'question',
+      questionId: 'q1',
+      questions: [{ id: '0', question: 'Which?' }],
+    });
+    connector.onApproval = () => undefined;
+  };
+  const a = new FakeConnector('a', [turn]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: first');
+
+  // The approval arrived first, so Esc denies it before the question.
+  await engine.interrupt();
+  let state = engine.getState();
+  assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: false }]);
+  assert.equal(state.pendingQuestion?.model, 'a');
+  assert.equal(a.cancelledQuestions.length, 0);
+  assert.equal(a.interrupted, 0);
+
+  await engine.interrupt();
+  state = engine.getState();
+  assert.deepEqual(a.cancelledQuestions, ['q1']);
+  assert.equal(state.pendingQuestion, null);
+  assert.equal(a.interrupted, 0);
+
+  await engine.interrupt();
+  await run;
+  assert.equal(a.interrupted, 1);
+});
+
+test('an answer is bound to the question number, not only the request id', async () => {
+  const a = new FakeConnector('a', []);
+  const engine = makeEngine([a]);
+  engine.handleRequestEvent('main', 'a', a, {
+    type: 'question',
+    questionId: 'multi',
+    questions: [
+      { id: '0', question: 'First?', options: [{ label: 'A' }, { label: 'B' }] },
+      { id: '1', question: 'Second?', options: [{ label: 'C' }, { label: 'D' }] },
+    ],
+  });
+  const id = engine.getState().pendingQuestion!.requestId;
+  await engine.submit('1', id, 0);
+  assert.equal(engine.getState().pendingQuestion?.index, 1);
+  assert.equal(a.questions.length, 0);
+
+  // The same request id is now showing question 2; a binding to question 1 is refused.
+  assert.equal(engine.rejectStaleRequest('1', id, 0), true);
+  await engine.submit('1', id, 0);
+  assert.equal(engine.getState().pendingQuestion?.index, 1);
+  assert.equal(a.questions.length, 0);
+  assert.ok(
+    infos(engine.getState()).some(
+      (e) => e.text.includes('The question changed while you were typing') && e.text.includes('not used'),
+    ),
+  );
+
+  await engine.submit('2', id, 1);
+  assert.equal(a.questions.length, 1);
+  assert.equal(a.questions[0].answers.length, 2);
+  assert.equal(a.questions[0].answers[0].selected[0], 'A');
+  assert.equal(a.questions[0].answers[1].selected[0], 'D');
 });

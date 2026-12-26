@@ -5,6 +5,7 @@ import { MemoryStorage, Storage, type EntryStore } from './storage.js';
 import { loadProjectInstructions, type ProjectInstructions } from './instructions.js';
 import { buildIntroduction } from './prompt.js';
 import type {
+  AgentEvent,
   AgreementMark,
   AnswerEntry,
   ApprovalEntry,
@@ -24,6 +25,7 @@ import type {
   Question,
   QuestionAnswer,
   QuestionEntry,
+  RequestSource,
   RoomState,
   ToolEntry,
   TurnEmit,
@@ -66,21 +68,32 @@ interface DiscussionState {
   skipNotified: Set<string>;
 }
 
-interface ApprovalItem {
+interface RequestBase {
+  /** Room-unique id; the connector's own id stays in connectorId. */
   id: string;
+  source: RequestSource;
   model: string;
-  summary: string;
+  connector: Connector;
   entryId: string;
+}
+
+interface ApprovalItem extends RequestBase {
+  kind: 'approval';
+  connectorId: string;
+  summary: string;
   editPath?: string;
 }
 
-interface QuestionItem {
-  requestId: string;
-  model: string;
+interface QuestionItem extends RequestBase {
+  kind: 'question';
+  connectorId: string;
+  entryIds: string[];
   questions: Question[];
   index: number;
   answers: QuestionAnswer[];
 }
+
+type RequestItem = ApprovalItem | QuestionItem;
 
 type SelectStep = { type: 'speaker'; model: InternalModel } | { type: 'end'; keep?: boolean };
 
@@ -118,6 +131,8 @@ export interface EngineOptions {
   storeFactory?: (sessionId: string) => EntryStore;
   sessionId?: string;
   clock?: () => number;
+  /** How long a request must be on screen before typing can bind to it (default 500 ms). */
+  requestDisplayDelayMs?: number;
   onQuit?: () => void;
 }
 
@@ -127,6 +142,8 @@ export function makeSessionId(now = new Date()): string {
 }
 
 export class DiscussionEngine {
+  /** Minimum time a request must be displayed before typing can bind to it. */
+  readonly requestDisplayDelayMs: number;
   private readonly cwd: string;
   private readonly models: InternalModel[];
   private readonly clock: () => number;
@@ -149,8 +166,10 @@ export class DiscussionEngine {
   private currentSpeaker: InternalModel | null = null;
   private streaming: { model: string; text: string } | null = null;
   private queued: string[] = [];
-  private approvalQueue: ApprovalItem[] = [];
-  private questionQueue: QuestionItem[] = [];
+  private requestQueue: RequestItem[] = [];
+  private requestCounter = 0;
+  /** Kept for stale-typing checks so an old room id can still be recognized. */
+  private requestKinds = new Map<string, 'approval' | 'question'>();
   private turnStartedAt: number | null = null;
   private interruptRequested = false;
   private ownerMessageCount = 0;
@@ -164,6 +183,7 @@ export class DiscussionEngine {
   constructor(options: EngineOptions) {
     this.cwd = options.cwd;
     this.clock = options.clock ?? (() => Date.now());
+    this.requestDisplayDelayMs = Math.max(0, options.requestDisplayDelayMs ?? 500);
     this.onQuit = options.onQuit;
     const sessionId = options.sessionId ?? makeSessionId();
     this.sessionId = sessionId;
@@ -259,20 +279,32 @@ export class DiscussionEngine {
   }
 
   private pendingApproval(): PendingApproval | null {
-    const a = this.approvalQueue[0];
-    return a ? { id: a.id, model: a.model, summary: a.summary } : null;
+    const item = this.requestQueue[0];
+    if (!item || item.kind !== 'approval') return null;
+    return {
+      id: item.id,
+      source: item.source,
+      model: item.model,
+      summary: item.summary,
+    };
   }
 
   private pendingQuestion(): PendingQuestion | null {
-    const q = this.questionQueue[0];
-    if (!q) return null;
+    const item = this.requestQueue[0];
+    if (!item || item.kind !== 'question') return null;
     return {
-      requestId: q.requestId,
-      model: q.model,
-      questions: q.questions,
-      index: q.index,
-      answers: [...q.answers],
+      requestId: item.id,
+      source: item.source,
+      model: item.model,
+      questions: item.questions,
+      index: item.index,
+      answers: [...item.answers],
     };
+  }
+
+  private nextRequestId(): string {
+    this.requestCounter += 1;
+    return `req-${this.requestCounter}`;
   }
 
   private findModel(name: string): InternalModel | undefined {
@@ -349,16 +381,83 @@ export class DiscussionEngine {
 
   // ── input and commands ──
 
-  async submit(text: string): Promise<void> {
+  /**
+   * The UI ties typed text to the request that was on screen when typing started
+   * (`requestId`, or null when no request was shown). Returns true and explains in
+   * chat when using the text now would answer a different or vanished request; the
+   * caller should keep the text in the input.
+   */
+  rejectStaleRequest(
+    text: string,
+    requestId: string | null,
+    questionIndex?: number | null,
+  ): boolean {
+    const reason = this.staleReason(text, requestId, questionIndex);
+    if (!reason) return false;
+    this.addInfo(reason);
+    return true;
+  }
+
+  private staleReason(
+    text: string,
+    requestId: string | null,
+    questionIndex?: number | null,
+  ): string | null {
+    const line = text.trim();
+    if (!line) return null;
+    const current = this.requestQueue[0];
+    if (current && requestId !== null && current.id === requestId) {
+      if (
+        current.kind === 'question' &&
+        questionIndex !== undefined &&
+        questionIndex !== null &&
+        current.index !== questionIndex
+      ) {
+        return 'The question changed while you were typing, so your answer was not used. Clear the input and answer the question on the screen.';
+      }
+      return null;
+    }
+    const boundKind = requestId === null ? null : this.requestKinds.get(requestId) ?? null;
+    const isYN = /^[yn]$/i.test(line);
+    if (boundKind === 'question') {
+      return current
+        ? 'A different request is on screen now, so your answer was not used. Clear the input and answer the request on the screen.'
+        : 'That question is no longer on screen, so your answer was not used. Clear the input and type it again if you still mean it.';
+    }
+    if (current?.kind === 'question') {
+      return requestId === null
+        ? `A question from ${current.model} appeared after you started typing, so your text was not used as an answer. Read it, clear the input and type your answer again.`
+        : 'A different request is on screen now, so your text was not used as an answer. Clear the input and answer the request on the screen.';
+    }
+    if (isYN && current?.kind === 'approval') {
+      return requestId === null
+        ? `An approval request from ${current.model} appeared after you started typing, so y/n was not used. Read it, clear the input and type y or n again.`
+        : 'A different request is on screen now, so y/n was not used. Read the request on the screen, clear the input and type y or n again.';
+    }
+    if (!current && isYN && boundKind === 'approval') {
+      return 'That approval request is no longer on screen, so y/n was not used. Clear the input and type y or n again if you still mean it.';
+    }
+    return null;
+  }
+
+  async submit(
+    text: string,
+    requestId?: string | null,
+    questionIndex?: number | null,
+  ): Promise<void> {
     const line = text.trim();
     if (!line) return;
-    if (this.questionQueue.length > 0) {
+    if (requestId !== undefined && this.rejectStaleRequest(line, requestId, questionIndex)) {
+      return;
+    }
+    const current = this.requestQueue[0];
+    if (current?.kind === 'question') {
       await this.answerQuestion(line);
       return;
     }
-    if (this.approvalQueue.length > 0) {
+    if (current?.kind === 'approval') {
       if (/^[yn]$/i.test(line)) {
-        await this.answerApproval(line.toLowerCase() === 'y');
+        await this.answerApproval(line.toLowerCase() === 'y', current.id);
         return;
       }
       if (line.startsWith('/')) {
@@ -546,8 +645,7 @@ export class DiscussionEngine {
     this.currentSpeaker = null;
     this.streaming = null;
     this.queued = [];
-    this.approvalQueue = [];
-    this.questionQueue = [];
+    this.requestQueue = [];
     this.autoMode = 'off';
     this.autoApprovalInFlight = false;
     this.turnStartedAt = null;
@@ -833,16 +931,22 @@ export class DiscussionEngine {
     }
     lines.push(`  last action: ${this.lastActionReport()}`);
     const waiting: string[] = [];
-    const approval = this.approvalQueue[0];
+    const approvals = this.requestQueue.filter(
+      (r): r is ApprovalItem => r.kind === 'approval',
+    );
+    const approval = approvals[0];
     if (approval) {
-      const count = this.approvalQueue.length;
+      const count = approvals.length;
       waiting.push(
         `${count} approval${count === 1 ? '' : 's'} (${approval.model}: ${oneLine(approval.summary, 60)})`,
       );
     }
-    const question = this.questionQueue[0];
+    const questions = this.requestQueue.filter(
+      (r): r is QuestionItem => r.kind === 'question',
+    );
+    const question = questions[0];
     if (question) {
-      const count = this.questionQueue.length;
+      const count = questions.length;
       waiting.push(`${count} question${count === 1 ? '' : 's'} (${question.model})`);
     }
     if (this.queued.length > 0) {
@@ -1114,12 +1218,12 @@ export class DiscussionEngine {
       this.finishCompletedTurn(model, d, turnNo, elapsedMs);
     } else if (outcome.reason === 'interrupted') {
       this.finishInterruptedTurn(model, elapsedMs);
-      this.cancelPendingInteractions();
       this.currentDiscussion = null;
     } else {
       this.finishErrorTurn(model, d, turnNo, elapsedMs, outcome);
     }
-    this.cleanupPendingAfterTurn();
+    // Only this source's requests belong to the turn that just ended.
+    this.cancelRequestsForSource('main');
     this.streaming = null;
     this.currentSpeaker = null;
     model.status = !model.enabled ? 'off' : !model.available ? 'unavailable' : 'idle';
@@ -1152,55 +1256,100 @@ export class DiscussionEngine {
         this.addError(ev.text, model.name);
         return;
       }
-      case 'approval': {
-        const entry = this.addEntry<ApprovalEntry>({
-          kind: 'approval',
-          model: model.name,
-          approvalId: ev.approvalId,
-          summary: ev.summary,
-          toolUseId: ev.toolUseId,
-        });
-        this.approvalQueue.push({
-          id: ev.approvalId,
-          model: model.name,
-          summary: ev.summary,
-          entryId: entry.id,
-          editPath: ev.editPath,
-        });
-        // Before emitting, so an auto-approved request never shows a prompt.
-        this.maybeAutoApprove();
-        this.emitChange();
-        return;
-      }
-      case 'question': {
-        for (let i = 0; i < ev.questions.length; i++) {
-          this.addEntry<QuestionEntry>({
-            kind: 'question',
-            model: model.name,
-            question: ev.questions[i],
-            index: i,
-            total: ev.questions.length,
-          });
-        }
-        this.questionQueue.push({
-          requestId: ev.questionId,
-          model: model.name,
-          questions: ev.questions,
-          index: 0,
-          answers: [],
-        });
-        this.emitChange();
-        return;
-      }
+      case 'approval':
+      case 'question':
       case 'question_cancelled': {
-        const idx = this.questionQueue.findIndex((q) => q.requestId === ev.questionId);
-        if (idx >= 0) {
-          const [removed] = this.questionQueue.splice(idx, 1);
-          this.addInfo(`Question from ${removed.model} was cancelled.`);
-        }
-        this.emitChange();
+        this.handleRequestEvent('main', model.name, model.connector, ev);
         return;
       }
+    }
+  }
+
+  /**
+   * Enqueue an approval, question or question-cancelled event from a source.
+   * Each request gets a room-unique id; the connector id is kept only for its reply.
+   */
+  handleRequestEvent(
+    source: RequestSource,
+    modelName: string,
+    connector: Connector,
+    ev: AgentEvent,
+  ): void {
+    if (ev.type === 'approval') {
+      const id = this.nextRequestId();
+      this.requestKinds.set(id, 'approval');
+      const entry = this.addEntry<ApprovalEntry>({
+        kind: 'approval',
+        model: modelName,
+        approvalId: id,
+        summary: ev.summary,
+        toolUseId: ev.toolUseId,
+      });
+      this.requestQueue.push({
+        kind: 'approval',
+        id,
+        source,
+        model: modelName,
+        connector,
+        entryId: entry.id,
+        connectorId: ev.approvalId,
+        summary: ev.summary,
+        editPath: ev.editPath,
+      });
+      // Before emitting, so an auto-approved request never shows a prompt.
+      this.maybeAutoApprove();
+      this.emitChange();
+      return;
+    }
+    if (ev.type === 'question') {
+      const id = this.nextRequestId();
+      this.requestKinds.set(id, 'question');
+      const entryIds: string[] = [];
+      for (let i = 0; i < ev.questions.length; i++) {
+        const entry = this.addEntry<QuestionEntry>({
+          kind: 'question',
+          model: modelName,
+          question: ev.questions[i],
+          index: i,
+          total: ev.questions.length,
+        });
+        entryIds.push(entry.id);
+      }
+      this.requestQueue.push({
+        kind: 'question',
+        id,
+        source,
+        model: modelName,
+        connector,
+        entryId: entryIds[0] ?? '',
+        entryIds,
+        connectorId: ev.questionId,
+        questions: ev.questions,
+        index: 0,
+        answers: [],
+      });
+      this.emitChange();
+      return;
+    }
+    if (ev.type === 'question_cancelled') {
+      const idx = this.requestQueue.findIndex(
+        (r) =>
+          r.kind === 'question' &&
+          r.source === source &&
+          r.connector === connector &&
+          r.connectorId === ev.questionId,
+      );
+      if (idx >= 0) {
+        const [removed] = this.requestQueue.splice(idx, 1);
+        if (removed.kind === 'question') {
+          for (const entryId of removed.entryIds) {
+            const entry = this.entries.find((e) => e.id === entryId);
+            if (entry && entry.kind === 'question') entry.cancelled = true;
+          }
+        }
+        this.addInfo(`Question from ${removed.model} was cancelled.`);
+      }
+      this.emitChange();
     }
   }
 
@@ -1305,39 +1454,44 @@ export class DiscussionEngine {
     return entry && entry.kind === 'approval' ? entry : undefined;
   }
 
-  async answerApproval(allowed: boolean): Promise<void> {
-    const item = this.approvalQueue.shift();
-    if (!item) return;
+  async answerApproval(allowed: boolean, requestId?: string): Promise<void> {
+    const idx =
+      requestId !== undefined
+        ? this.requestQueue.findIndex((r) => r.id === requestId && r.kind === 'approval')
+        : this.requestQueue.findIndex((r) => r.kind === 'approval');
+    if (idx < 0) return;
+    const [item] = this.requestQueue.splice(idx, 1) as ApprovalItem[];
     const entry = this.findApprovalEntry(item.entryId);
     if (entry) entry.decision = allowed ? 'approved' : 'denied';
-    const model = this.findModel(item.model);
-    if (model) {
-      try {
-        await model.connector.answerApproval(item.id, allowed);
-      } catch (err) {
-        this.addError(errorMessage(err), item.model);
-      }
+    try {
+      await item.connector.answerApproval(item.connectorId, allowed);
+    } catch (err) {
+      this.addError(errorMessage(err), item.model);
     }
     // The next queued request may be one /auto can approve.
     this.maybeAutoApprove();
     this.emitChange();
   }
 
-  /** Approve the first queued tool request if the /auto mode allows it. */
+  /**
+   * Approve eligible main requests if the /auto mode allows it, even when a
+   * helper request or a question is waiting ahead of them. Helper requests are
+   * never auto-approved.
+   */
   private maybeAutoApprove(): void {
     if (this.autoMode === 'off' || this.autoApprovalInFlight) return;
-    const item = this.approvalQueue[0];
+    const item = this.requestQueue.find(
+      (r): r is ApprovalItem =>
+        r.kind === 'approval' &&
+        r.source === 'main' &&
+        (this.autoMode === 'on' ||
+          (r.editPath !== undefined && isSafeProjectEdit(this.cwd, r.editPath))),
+    );
     if (!item) return;
-    if (
-      this.autoMode === 'edits' &&
-      (item.editPath === undefined || !isSafeProjectEdit(this.cwd, item.editPath))
-    ) {
-      return;
-    }
     const entry = this.findApprovalEntry(item.entryId);
     if (entry) entry.auto = true;
     this.autoApprovalInFlight = true;
-    void this.answerApproval(true)
+    void this.answerApproval(true, item.id)
       .catch(() => undefined)
       .finally(() => {
         this.autoApprovalInFlight = false;
@@ -1346,8 +1500,8 @@ export class DiscussionEngine {
   }
 
   async answerQuestion(line: string): Promise<void> {
-    const item = this.questionQueue[0];
-    if (!item) return;
+    const item = this.requestQueue[0];
+    if (!item || item.kind !== 'question') return;
     const question = item.questions[item.index];
     const options = question?.options ?? [];
     const trimmed = line.trim();
@@ -1374,72 +1528,71 @@ export class DiscussionEngine {
     const echo = answer.selected.length > 0 ? answer.selected.join(', ') : answer.custom ?? '';
     this.addEntry<AnswerEntry>({ kind: 'answer', model: item.model, text: echo });
     if (item.index >= item.questions.length) {
-      this.questionQueue.shift();
-      const model = this.findModel(item.model);
-      if (model) {
-        try {
-          await model.connector.answerQuestion(item.requestId, item.answers);
-        } catch (err) {
-          this.addError(errorMessage(err), item.model);
-        }
+      this.requestQueue.shift();
+      try {
+        await item.connector.answerQuestion(item.connectorId, item.answers);
+      } catch (err) {
+        this.addError(errorMessage(err), item.model);
       }
     }
     this.emitChange();
   }
 
+  private markQuestionCancelled(item: QuestionItem): void {
+    for (const entryId of item.entryIds) {
+      const entry = this.entries.find((e) => e.id === entryId);
+      if (entry && entry.kind === 'question') entry.cancelled = true;
+    }
+  }
+
   private async cancelCurrentQuestion(): Promise<void> {
-    const item = this.questionQueue.shift();
-    if (!item) return;
-    const model = this.findModel(item.model);
-    if (model) {
-      try {
-        await model.connector.cancelQuestion(item.requestId);
-      } catch (err) {
-        this.addError(errorMessage(err), item.model);
-      }
+    const item = this.requestQueue[0];
+    if (!item || item.kind !== 'question') return;
+    this.requestQueue.shift();
+    this.markQuestionCancelled(item);
+    try {
+      await item.connector.cancelQuestion(item.connectorId);
+    } catch (err) {
+      this.addError(errorMessage(err), item.model);
     }
     this.addInfo('Question cancelled.');
     this.emitChange();
   }
 
-  private cancelPendingInteractions(): void {
-    for (const item of this.approvalQueue) {
-      const entry = this.findApprovalEntry(item.entryId);
-      if (entry && !entry.decision) entry.decision = 'cancelled';
+  /**
+   * Cancel pending requests from one source; other sources' requests stay.
+   * Used when that source's turn ends or is stopped.
+   */
+  cancelRequestsForSource(source: RequestSource): void {
+    const removed = this.requestQueue.filter((r) => r.source === source);
+    if (removed.length === 0) return;
+    this.requestQueue = this.requestQueue.filter((r) => r.source !== source);
+    let cancelledQuestions = 0;
+    for (const item of removed) {
+      if (item.kind === 'approval') {
+        const entry = this.findApprovalEntry(item.entryId);
+        if (entry && !entry.decision) entry.decision = 'cancelled';
+      } else {
+        cancelledQuestions += 1;
+        this.markQuestionCancelled(item);
+      }
     }
-    if (this.approvalQueue.length > 0) this.approvalQueue = [];
-    if (this.questionQueue.length > 0) {
-      const count = this.questionQueue.length;
-      this.questionQueue = [];
-      this.addInfo(count === 1 ? 'Question cancelled.' : 'Questions cancelled.');
-    }
-    this.emitChange();
-  }
-
-  private cleanupPendingAfterTurn(): void {
-    // Anything left unanswered when a turn ends can never be answered anymore.
-    for (const item of this.approvalQueue) {
-      const entry = this.findApprovalEntry(item.entryId);
-      if (entry && !entry.decision) entry.decision = 'cancelled';
-    }
-    this.approvalQueue = [];
-    if (this.questionQueue.length > 0) {
-      this.questionQueue = [];
-      this.addInfo('Question cancelled.');
+    if (cancelledQuestions > 0) {
+      this.addInfo(cancelledQuestions === 1 ? 'Question cancelled.' : 'Questions cancelled.');
+    } else {
+      this.emitChange();
     }
   }
 
   // ── interrupt ──
 
   async interrupt(): Promise<void> {
-    // Esc first rejects/cancels the pending request; only the next Esc
+    // Esc first rejects/cancels the request on screen; only the next Esc
     // interrupts the speaker and stops the discussion.
-    if (this.questionQueue.length > 0) {
-      await this.cancelCurrentQuestion();
-      return;
-    }
-    if (this.approvalQueue.length > 0) {
-      await this.answerApproval(false);
+    const top = this.requestQueue[0];
+    if (top) {
+      if (top.kind === 'question') await this.cancelCurrentQuestion();
+      else await this.answerApproval(false, top.id);
       return;
     }
     if (!this.currentSpeaker && !this.activeLoopPromise) {
@@ -1450,15 +1603,8 @@ export class DiscussionEngine {
       return;
     }
     this.interruptRequested = true;
-    for (const item of this.approvalQueue) {
-      const entry = this.findApprovalEntry(item.entryId);
-      if (entry && !entry.decision) entry.decision = 'cancelled';
-    }
-    this.approvalQueue = [];
-    if (this.questionQueue.length > 0) {
-      this.questionQueue = [];
-      this.addInfo('Question cancelled.');
-    }
+    // Stopping the main discussion cancels only main requests, never a helper's.
+    this.cancelRequestsForSource('main');
     const speaker = this.currentSpeaker;
     this.emitChange();
     if (speaker) {
@@ -1497,8 +1643,7 @@ export class DiscussionEngine {
     this.interruptRequested = true;
     this.currentDiscussion = null;
     this.queued = [];
-    this.approvalQueue = [];
-    this.questionQueue = [];
+    this.requestQueue = [];
     this.currentSpeaker = null;
     this.streaming = null;
     const activeLoop = this.activeLoopPromise;

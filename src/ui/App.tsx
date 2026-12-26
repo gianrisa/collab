@@ -238,7 +238,8 @@ function foldedLines(
 function questionLines(entry: QuestionEntry, width: number): VisualLine[] {
   const header = entry.question.header ? `[${entry.question.header}] ` : '';
   const num = entry.total > 1 ? ` (${entry.index + 1}/${entry.total})` : '';
-  let text = `${header}${entry.question.question}${num}`;
+  const cancelled = entry.cancelled ? ' (cancelled)' : '';
+  let text = `${header}${entry.question.question}${num}${cancelled}`;
   if (entry.question.detail) text += `\n${entry.question.detail}`;
   if (entry.question.options?.length) {
     entry.question.options.forEach((o, i) => {
@@ -375,6 +376,48 @@ export function App({ engine }: AppProps): React.ReactElement {
   const approvalPanelRef = useRef({ overflow: false, contentRows: 1, maxScroll: 0 });
   const stateRef = useRef(state);
   stateRef.current = state;
+  // Refs keep fast keystrokes (y then Enter before a redraw) consistent with the
+  // text and request that were actually on screen when typing started.
+  const inputRef = useRef('');
+  const cursorRef = useRef(0);
+  const requestBindingRef = useRef<
+    { requestId: string | null; questionIndex: number | null } | undefined
+  >(undefined);
+
+  const displayedRequestInfo = (
+    shown: RoomState,
+  ): { key: string | null; requestId: string | null; questionIndex: number | null } => {
+    if (shown.pendingApproval) {
+      const id = shown.pendingApproval.id;
+      return { key: `approval:${id}`, requestId: id, questionIndex: null };
+    }
+    if (shown.pendingQuestion) {
+      const id = shown.pendingQuestion.requestId;
+      const index = shown.pendingQuestion.index;
+      return { key: `question:${id}:${index}`, requestId: id, questionIndex: index };
+    }
+    return { key: null, requestId: null, questionIndex: null };
+  };
+  // When the request (or question number) currently on screen first appeared.
+  const displayRef = useRef<{ key: string | null; since: number }>({
+    key: null,
+    since: Date.now(),
+  });
+  const shownOnScreen = displayedRequestInfo(state);
+  if (displayRef.current.key !== shownOnScreen.key) {
+    displayRef.current = { key: shownOnScreen.key, since: Date.now() };
+  }
+  const updateCursor = (next: number): void => {
+    cursorRef.current = next;
+    setCursor(next);
+  };
+  const updateInput = (next: string, nextCursor: number): void => {
+    inputRef.current = next;
+    cursorRef.current = nextCursor;
+    if (next.length === 0) requestBindingRef.current = undefined;
+    setInput(next);
+    setCursor(nextCursor);
+  };
 
   useEffect(() => {
     const unsubscribe = engine.subscribe((next) => setState(next));
@@ -722,53 +765,60 @@ export function App({ engine }: AppProps): React.ReactElement {
     }
 
     if (key.return) {
-      const line = input;
-      setInput('');
-      setCursor(0);
-      if (!line.trim()) return;
-      void engine.submit(line);
+      const line = inputRef.current;
+      if (!line.trim()) {
+        if (line.length > 0) updateInput('', 0);
+        return;
+      }
+      const binding = requestBindingRef.current ?? { requestId: null, questionIndex: null };
+      if (engine.rejectStaleRequest(line, binding.requestId, binding.questionIndex)) return;
+      updateInput('', 0);
+      void engine.submit(line, binding.requestId, binding.questionIndex);
       return;
     }
     if (key.backspace) {
-      if (cursor > 0) {
-        setInput((s) => s.slice(0, cursor - 1) + s.slice(cursor));
-        setCursor((c) => Math.max(0, c - 1));
+      const cur = cursorRef.current;
+      if (cur > 0) {
+        const value = inputRef.current;
+        updateInput(value.slice(0, cur - 1) + value.slice(cur), cur - 1);
       }
       return;
     }
     if (key.delete) {
-      if (cursor < input.length) {
-        setInput((s) => s.slice(0, cursor) + s.slice(cursor + 1));
+      const cur = cursorRef.current;
+      const value = inputRef.current;
+      if (cur < value.length) {
+        updateInput(value.slice(0, cur) + value.slice(cur + 1), cur);
       }
       return;
     }
     if (key.leftArrow) {
-      setCursor((c) => Math.max(0, c - 1));
+      updateCursor(Math.max(0, cursorRef.current - 1));
       return;
     }
     if (key.rightArrow) {
-      setCursor((c) => Math.min(input.length, c + 1));
+      updateCursor(Math.min(inputRef.current.length, cursorRef.current + 1));
       return;
     }
     if (key.home) {
-      setCursor(0);
+      updateCursor(0);
       return;
     }
     if (key.end) {
-      setCursor(input.length);
+      updateCursor(inputRef.current.length);
       return;
     }
     if (key.ctrl && rawInput === 'u') {
-      setInput('');
-      setCursor(0);
+      updateInput('', 0);
       return;
     }
     if (key.ctrl && rawInput === 'w') {
-      const before = input.slice(0, cursor);
+      const value = inputRef.current;
+      const cur = cursorRef.current;
+      const before = value.slice(0, cur);
       const trimmed = before.replace(/\S+\s*$/, '');
       const removed = before.length - trimmed.length;
-      setInput(trimmed + input.slice(cursor));
-      setCursor((c) => Math.max(0, c - removed));
+      updateInput(trimmed + value.slice(cur), Math.max(0, cur - removed));
       return;
     }
     if (key.tab) return;
@@ -776,8 +826,21 @@ export function App({ engine }: AppProps): React.ReactElement {
     if (rawInput) {
       const cleaned = rawInput.replace(/[\r\n\t]/g, ' ').replace(/[\x00-\x1f\x7f]/g, '');
       if (!cleaned) return;
-      setInput((s) => s.slice(0, cursor) + cleaned + s.slice(cursor));
-      setCursor((c) => c + cleaned.length);
+      const value = inputRef.current;
+      const cur = cursorRef.current;
+      // Tie the text to the request (and question number) actually displayed when
+      // typing started, once it has been on screen long enough to read.
+      if (value.length === 0) {
+        const shown = displayedRequestInfo(stateRef.current);
+        const ready =
+          shown.requestId !== null &&
+          displayRef.current.key === shown.key &&
+          Date.now() - displayRef.current.since >= engine.requestDisplayDelayMs;
+        requestBindingRef.current = ready
+          ? { requestId: shown.requestId, questionIndex: shown.questionIndex }
+          : { requestId: null, questionIndex: null };
+      }
+      updateInput(value.slice(0, cur) + cleaned + value.slice(cur), cur + cleaned.length);
     }
   });
 

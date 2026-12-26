@@ -93,6 +93,7 @@ export interface QuestionEntry extends BaseEntry {
   question: Question;
   index: number;
   total: number;
+  cancelled?: boolean;
 }
 
 export interface AnswerEntry extends BaseEntry {
@@ -174,14 +175,21 @@ export interface ModelState {
 
 export type AutoMode = 'off' | 'edits' | 'on';
 
+/** Where a pending approval or question came from. */
+export type RequestSource = 'main' | 'helper';
+
 export interface PendingApproval {
+  /** Room-unique request id, not the connector's own id. */
   id: string;
+  source: RequestSource;
   model: string;
   summary: string;
 }
 
 export interface PendingQuestion {
+  /** Room-unique request id, not the connector's own id. */
   requestId: string;
+  source: RequestSource;
   model: string;
   questions: Question[];
   index: number;

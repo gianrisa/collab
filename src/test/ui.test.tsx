@@ -19,7 +19,12 @@ function stripAnsi(text: string): string {
 
 const PROJECT_DIR = path.join(os.homedir(), 'project');
 
-function makeEngine(connectors: FakeConnector[], limit = 6, cwd = PROJECT_DIR): DiscussionEngine {
+function makeEngine(
+  connectors: FakeConnector[],
+  limit = 6,
+  cwd = PROJECT_DIR,
+  requestDisplayDelayMs?: number,
+): DiscussionEngine {
   return new DiscussionEngine({
     config: {
       turnLimit: limit,
@@ -28,6 +33,7 @@ function makeEngine(connectors: FakeConnector[], limit = 6, cwd = PROJECT_DIR): 
     cwd,
     connectors: new Map(connectors.map((c) => [c.name, c])),
     store: null,
+    requestDisplayDelayMs,
     createConnector: () => {
       throw new Error('unexpected');
     },
@@ -141,7 +147,7 @@ test('ui: approval bar shows the full command and accepts y/n only via the bar',
   const a = new FakeConnector('alpha', [turn]);
   const engine = makeEngine([a]);
   const run = engine.submit('run tests');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: cargo test --workspace');
   let out = render(engine);
   assert.match(out, /alpha wants to run: cargo test --workspace/);
   assert.match(out, /\[y\]es \/ \[n\]o/);
@@ -165,7 +171,7 @@ test('ui: long approval commands wrap in full instead of being cut off', async (
   const a = new FakeConnector('alpha', [turn]);
   const engine = makeEngine([a]);
   const run = engine.submit('run long');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap-long');
+  await waitFor(() => engine.getState().pendingApproval?.summary === `run: ${command}`);
   const raw = renderToString(<App engine={engine} />, { columns: 60 });
   const out = stripAnsi(raw);
   const noBox = out.replace(/[│┌┐└┘├┤─]/g, '');
@@ -391,7 +397,7 @@ test('ui: denials and tool errors stay visible when details are hidden', async (
   const a = new FakeConnector('alpha', [turn]);
   const engine = makeEngine([a]);
   const run = engine.submit('go');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap-deny');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: rm -rf /tmp/x');
   const pendingOut = render(engine);
   assert.ok(!/alpha: 1 command/.test(pendingOut), 'a pending action is not counted as run');
   await engine.answerApproval(false);
@@ -527,7 +533,7 @@ test('ui: a long approval scrolls inside its panel and keeps the y/n prompt visi
   const a = new FakeConnector('alpha', [turn]);
   const engine = makeEngine([a]);
   const run = engine.submit('run it');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap-long');
+  await waitFor(() => engine.getState().pendingApproval?.summary === `run: ${lines.join('\n')}`);
   const ui = renderInteractive(engine, 80, 24);
   try {
     await waitFor(() => ui.frameCount() > 2);
@@ -568,7 +574,7 @@ test('ui: approval text with tabs and wide characters stays within the terminal 
   const a = new FakeConnector('alpha', [turn]);
   const engine = makeEngine([a]);
   const run = engine.submit('run it');
-  await waitFor(() => engine.getState().pendingApproval?.id === 'ap-wide');
+  await waitFor(() => engine.getState().pendingApproval?.summary === summary);
   const ui = renderInteractive(engine, 60, 30);
   try {
     await waitFor(() => ui.lastFrame().includes('中文'));
@@ -626,5 +632,343 @@ test('ui: /auto edits has its own status bar marker', async () => {
     assert.ok(!/AUTO-APPROVE ON/.test(out));
   } finally {
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('ui: a y typed for a replaced approval stays in the input and is not used', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'approval', approvalId: 'first', summary: 'run: echo first' });
+    connector.onApproval = (id, allowed) => {
+      if (id === 'first') {
+        emit({ type: 'approval', approvalId: 'second', summary: 'run: echo second' });
+      } else if (id === 'second') {
+        emit({
+          type: 'text_delta',
+          text: allowed ? '\nsecond approved\n[AGREE]' : '\nsecond denied\n[AGREE]',
+        });
+        resolve({ reason: 'completed' });
+      }
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a], 6, PROJECT_DIR, 0);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo first');
+  const firstId = engine.getState().pendingApproval!.id;
+  const ui = renderInteractive(engine, 100, 30);
+  try {
+    await waitFor(() => ui.lastFrame().includes('wants to run: echo first'));
+    ui.write('y');
+    await waitFor(() => ui.lastFrame().includes('> y'), 'typed y is shown');
+
+    await engine.answerApproval(false, firstId);
+    await waitFor(() => ui.lastFrame().includes('wants to run: echo second'));
+    ui.write('\r');
+    await waitFor(() => ui.lastFrame().includes('not used'));
+    const frame = ui.lastFrame();
+    assert.match(frame, /A different request is on screen now/);
+    assert.ok(frame.includes('> y'), 'the y stays in the input');
+    assert.deepEqual(a.approvals, [{ id: 'first', allowed: false }]);
+    assert.equal(engine.getState().pendingApproval?.summary, 'run: echo second');
+
+    // Clearing the input and typing again links to the request now on screen.
+    ui.write('\x15'); // Ctrl+U
+    await waitFor(() => !ui.lastFrame().includes('> y'));
+    ui.write('y');
+    await waitFor(() => ui.lastFrame().includes('> y'));
+    ui.write('\r');
+    await run;
+    assert.deepEqual(a.approvals, [
+      { id: 'first', allowed: false },
+      { id: 'second', allowed: true },
+    ]);
+    assert.match(ui.lastFrame(), /second approved/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('ui: a y typed before an approval appears is not used even when Enter follows quickly', async () => {
+  let release!: () => void;
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'text_delta', text: 'working' });
+    release = () => emit({ type: 'tool', summary: 'run: ls' });
+    connector.onApproval = (_id, allowed) => {
+      emit({ type: 'text_delta', text: allowed ? '\napproved\n[AGREE]' : '\ndenied\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a], 6, PROJECT_DIR, 0);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().streaming?.text === 'working');
+  const ui = renderInteractive(engine, 100, 30);
+  try {
+    await waitFor(() => ui.lastFrame().includes('working'));
+    ui.write('y');
+    await waitFor(() => ui.lastFrame().includes('> y'), 'typed y is shown');
+    // The approval arrives after typing started; Enter is sent before waiting for a redraw.
+    engine.handleRequestEvent('main', 'alpha', a, {
+      type: 'approval',
+      approvalId: 'ap1',
+      summary: 'run: echo fast',
+    });
+    ui.write('\r');
+    await waitFor(() =>
+      engine
+        .getState()
+        .entries.some((e) => e.kind === 'info' && e.text.includes('appeared after you started typing')),
+    );
+    let frame = ui.lastFrame();
+    assert.match(frame, /appeared after you started typing/);
+    assert.ok(frame.includes('> y'), 'the y stays in the input');
+    assert.equal(a.approvals.length, 0);
+    assert.equal(engine.getState().pendingApproval?.summary, 'run: echo fast');
+
+    ui.write('\x15'); // Ctrl+U
+    await waitFor(() => !ui.lastFrame().includes('> y'));
+    ui.write('y');
+    await waitFor(() => ui.lastFrame().includes('> y'));
+    ui.write('\r');
+    await run;
+    assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: true }]);
+    frame = ui.lastFrame();
+    assert.match(frame, /approved/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('ui: an answer typed for a replaced question stays in the input and is not used', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({
+      type: 'question',
+      questionId: 'q1',
+      questions: [{ id: '0', question: 'First?', options: [{ label: 'A' }, { label: 'B' }] }],
+    });
+    connector.onQuestion = (id) => {
+      if (id === 'q1') {
+        emit({
+          type: 'question',
+          questionId: 'q2',
+          questions: [{ id: '0', question: 'Second?', options: [{ label: 'C' }, { label: 'D' }] }],
+        });
+      } else if (id === 'q2') {
+        emit({ type: 'text_delta', text: '\nall answered\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      }
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a], 6, PROJECT_DIR, 0);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingQuestion?.questions[0]?.question === 'First?');
+  const ui = renderInteractive(engine, 100, 30);
+  try {
+    await waitFor(() => ui.lastFrame().includes('First?'));
+    ui.write('1');
+    await waitFor(() => ui.lastFrame().includes('? 1'), 'typed answer is shown');
+
+    await engine.answerQuestion('1');
+    await waitFor(() => ui.lastFrame().includes('Second?'));
+    ui.write('\r');
+    await waitFor(() => ui.lastFrame().includes('not used'));
+    const frame = ui.lastFrame();
+    assert.match(frame, /A different request is on screen now/);
+    assert.ok(frame.includes('? 1'), 'the answer stays in the input');
+    assert.equal(a.questions.length, 1);
+    assert.equal(engine.getState().pendingQuestion?.questions[0]?.question, 'Second?');
+
+    ui.write('\x15'); // Ctrl+U
+    await waitFor(() => !ui.lastFrame().includes('? 1'));
+    ui.write('2');
+    await waitFor(() => ui.lastFrame().includes('? 2'));
+    ui.write('\r');
+    await run;
+    assert.equal(a.questions.length, 2);
+    assert.equal(a.questions[1].answers[0].selected[0], 'D');
+    assert.match(ui.lastFrame(), /all answered/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('ui: helper requests are labelled with their source and cancelled ones stay marked', async () => {
+  const a = new FakeConnector('alpha', []);
+  const helper = new FakeConnector('helper', []);
+  const engine = makeEngine([a]);
+  engine.handleRequestEvent('helper', 'helper', helper, {
+    type: 'approval',
+    approvalId: 'h1',
+    summary: 'run: helper command',
+  });
+  let out = render(engine);
+  assert.match(out, /helper wants to run: helper command/);
+  await engine.interrupt();
+  out = render(engine);
+  assert.match(out, /helper wants to run: helper command \(denied\)/);
+
+  engine.handleRequestEvent('helper', 'helper', helper, {
+    type: 'question',
+    questionId: 'hq',
+    questions: [{ id: '0', question: 'Helper question?' }],
+  });
+  out = render(engine);
+  assert.match(out, /Helper question\?/);
+  engine.cancelRequestsForSource('helper');
+  out = render(engine);
+  assert.match(out, /Helper question\? \(cancelled\)/);
+});
+
+test('ui: a y typed before an approval has been on screen long enough is not used', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'approval', approvalId: 'first', summary: 'run: echo first' });
+    connector.onApproval = (id, allowed) => {
+      if (id === 'first') {
+        emit({ type: 'approval', approvalId: 'second', summary: 'run: echo slow' });
+      } else {
+        emit({ type: 'text_delta', text: allowed ? '\napproved\n[AGREE]' : '\ndenied\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      }
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a], 6, PROJECT_DIR, 5000);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo first');
+  const firstId = engine.getState().pendingApproval!.id;
+  const ui = renderInteractive(engine, 100, 30);
+  try {
+    await waitFor(() => ui.lastFrame().includes('wants to run: echo first'));
+    await engine.answerApproval(false, firstId);
+    await waitFor(() => ui.lastFrame().includes('wants to run: echo slow'));
+    // The second approval just appeared; typing right away must not count for it.
+    ui.write('y');
+    await waitFor(() => ui.lastFrame().includes('> y'), 'typed y is shown');
+    ui.write('\r');
+    await waitFor(() => ui.lastFrame().includes('not used'));
+    const frame = ui.lastFrame();
+    assert.match(frame, /appeared after you started typing/);
+    assert.ok(frame.includes('> y'), 'the y stays in the input');
+    assert.deepEqual(a.approvals, [{ id: 'first', allowed: false }]);
+    assert.equal(engine.getState().pendingApproval?.summary, 'run: echo slow');
+  } finally {
+    await engine.interrupt();
+    await run;
+    ui.unmount();
+  }
+});
+
+test('ui: a request accepts y again after it has been on screen for the configured delay', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'approval', approvalId: 'ap1', summary: 'run: echo delayed' });
+    connector.onApproval = (_id, allowed) => {
+      emit({ type: 'text_delta', text: allowed ? '\napproved\n[AGREE]' : '\ndenied\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a], 6, PROJECT_DIR, 40);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo delayed');
+  const ui = renderInteractive(engine, 100, 30);
+  try {
+    await waitFor(() => ui.lastFrame().includes('wants to run: echo delayed'));
+    await new Promise((r) => setTimeout(r, 60));
+    ui.write('y');
+    await waitFor(() => ui.lastFrame().includes('> y'), 'typed y is shown');
+    ui.write('\r');
+    await run;
+    assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: true }]);
+    assert.match(ui.lastFrame(), /approved/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('ui: a fast answer cannot spill into the next question of the same request', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({
+      type: 'question',
+      questionId: 'multi',
+      questions: [
+        { id: '0', question: 'First?', options: [{ label: 'A' }, { label: 'B' }] },
+        { id: '1', question: 'Delete everything?', options: [{ label: 'Yes' }, { label: 'No' }] },
+      ],
+    });
+    connector.onQuestion = () => {
+      emit({ type: 'text_delta', text: '\nboth done\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a], 6, PROJECT_DIR, 40);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingQuestion?.index === 0);
+  const ui = renderInteractive(engine, 100, 30);
+  try {
+    const tick = () => new Promise((r) => setImmediate(r));
+    await waitFor(() => ui.lastFrame().includes('? answer alpha: First?'));
+    await new Promise((r) => setTimeout(r, 60));
+    ui.write('1');
+    await tick();
+    ui.write('\r');
+    await waitFor(() => ui.lastFrame().includes('? answer alpha: Delete everything?'));
+    // Type immediately: question 2 has not been on screen for the delay yet.
+    ui.write('1');
+    await tick();
+    ui.write('\r');
+    await tick();
+    await waitFor(() => ui.lastFrame().includes('not used'));
+    let frame = ui.lastFrame();
+    assert.match(frame, /not used/);
+    assert.ok(frame.includes('? 1'), 'the second answer stays in the input');
+    assert.equal(a.questions.length, 0);
+    assert.equal(engine.getState().pendingQuestion?.index, 1);
+
+    await new Promise((r) => setTimeout(r, 60));
+    ui.write('\x15'); // Ctrl+U
+    await waitFor(() => !ui.lastFrame().includes('? 1'));
+    ui.write('2');
+    await tick();
+    await waitFor(() => ui.lastFrame().includes('? 2'));
+    ui.write('\r');
+    await tick();
+    await run;
+    assert.equal(a.questions.length, 1);
+    assert.equal(a.questions[0].answers[1].selected[0], 'No');
+    frame = ui.lastFrame();
+    assert.match(frame, /both done/);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test('ui: Enter on a line of only spaces clears it and its request binding', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'approval', approvalId: 'ap1', summary: 'run: echo spaces' });
+    connector.onApproval = (_id, allowed) => {
+      emit({ type: 'text_delta', text: allowed ? '\napproved\n[AGREE]' : '\ndenied\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a], 6, PROJECT_DIR, 0);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingApproval?.summary === 'run: echo spaces');
+  const ui = renderInteractive(engine, 100, 30);
+  try {
+    await waitFor(() => ui.lastFrame().includes('wants to run: echo spaces'));
+    ui.write('   ');
+    await waitFor(() => ui.lastFrame().includes('>    '), 'spaces are shown');
+    ui.write('\r');
+    await waitFor(() => ui.lastFrame().includes('type y or n, then Enter'));
+    ui.write('y');
+    await waitFor(() => ui.lastFrame().includes('> y'));
+    ui.write('\r');
+    await run;
+    assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: true }]);
+  } finally {
+    ui.unmount();
   }
 });

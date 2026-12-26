@@ -121,10 +121,20 @@ chat. It cannot approve anything or override the room rules.
   `editPath` on the approval event; the displayed summary is never parsed for this decision.
 - Agent questions appear in the chat and are answered from the input line: an option number, or
   free text.
-- **Input precedence:** a pending question takes the next line typed. A pending approval takes only
-  `y` or `n`; other text is queued, while `/` commands still run (so `/auto on` can approve the
-  waiting request). Requests are handled one at a time. Esc first rejects or cancels
-  the pending request; Esc again interrupts the discussion.
+- **Input precedence:** approvals and questions share one queue in order of arrival, one on screen
+  at a time, labelled with its source and given a room-unique id (the connector's own id is kept
+  only for the reply). A pending question takes the next line typed. A pending approval takes only
+  `y` or `n`; other text queues/joins, while `/` commands still run (so `/auto on` can approve the
+  waiting request). The UI ties typed text to the request (and question number, for multi-question
+  requests) that was on screen when typing started and sends its room id and question number; a
+  request must have been displayed for about 500 ms first (configurable for tests), otherwise it
+  counts as appearing after typing started. If another or no request is on screen at Enter, or the
+  question number changed, a `y`, `n` or answer is not used, the text stays in the input and the
+  chat explains why. Clearing the input and typing
+  again binds to the request on screen at that moment. `/auto` never approves a helper request,
+  and still approves eligible main requests waiting behind one. Cancelling or ending a turn only
+  cancels the requests of that source and marks them cancelled in the chat. Esc first rejects or
+  cancels the request on screen; Esc again interrupts the discussion.
 - `/new` starts fresh agent sessions, a new chat file, a full turn limit, the original order and
   auto-approval off. The old chat file is kept.
 - Commands: `/help`, `/models` (status), `/status` (live work status), `/on <name>`, `/off <name>`,

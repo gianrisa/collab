@@ -48,7 +48,13 @@ npm test            # build, then run the test suite against scripted fake model
   same as an unaddressed message. `Esc` interrupts the current speaker and stops the
   discussion.
 - **Approvals.** When Claude Code asks for permission, the request waits for `y` or `n`,
-  then Enter. Actions it doesn't ask about, such as those covered by allow rules in your
+  then Enter. Approvals and questions share one queue in arrival order, one request on screen
+  at a time. Typing is tied to the request that was on screen when you started typing, and
+  to the question number for multi-question requests: if it is replaced, disappears, or a
+  request appears after you started, a `y`/`n` or answer is not used, the text stays in the
+  input, and the chat says why. A request must be on screen for about half a second before
+  typing counts for it. Clear the input and type again to answer the request now on screen.
+  Actions it doesn't ask about, such as those covered by allow rules in your
   Claude settings, run without a prompt. The approval panel shows the full command or edit
   preview; when a request is taller than the screen, it scrolls inside the panel and the
   `y`/`n` prompt stays pinned, with a line count telling you how much is hidden. If you don't
