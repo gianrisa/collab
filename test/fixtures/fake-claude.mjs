@@ -12,6 +12,8 @@ const resumeId = resumed ? args[args.indexOf('--resume') + 1] : undefined;
 const sessionId = process.env.FAKE_CLAUDE_SESSION || 'sess-123';
 let turn = 0;
 const pending = new Map();
+let backgroundDone = true;
+let onBackgroundDone = null;
 
 function log(event, data = {}) {
   if (!logPath) return;
@@ -84,6 +86,32 @@ function handleUser(msg) {
   if (scenario === 'result-only') {
     emitInit();
     resultSuccess('result only\n[AGREE]');
+    return;
+  }
+
+  if (scenario === 'background') {
+    emitInit();
+    if (turn === 1) {
+      finishSuccess('first answer\n[AGREE]');
+      // A background task finishes shortly after the turn: the CLI starts an
+      // unsolicited turn (deltas, assistant message, then a late result).
+      backgroundDone = false;
+      setTimeout(() => {
+        emitDeltas('background update');
+        assistant('background update');
+        setTimeout(() => {
+          resultSuccess('background update');
+          backgroundDone = true;
+          const cb = onBackgroundDone;
+          onBackgroundDone = null;
+          if (cb) cb();
+        }, 60);
+      }, 15);
+      return;
+    }
+    const answer = () => finishSuccess('second answer\n[AGREE]');
+    if (!backgroundDone) onBackgroundDone = answer;
+    else answer();
     return;
   }
 
@@ -257,6 +285,11 @@ function handleUser(msg) {
 }
 
 log('spawn');
+
+if (scenario === 'exit-immediately') {
+  process.stderr.write('not logged in\n');
+  process.exit(1);
+}
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {

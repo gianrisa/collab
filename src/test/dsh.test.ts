@@ -351,3 +351,16 @@ test('dsh: missing executable fails start and sendTurn reports unavailable', asy
   assert.match(outcome.error || '', /failed to start/);
   await connector.stop();
 });
+
+test('dsh: a runtime that exits right after start does not crash the room', async () => {
+  await withScenario('exit-immediately', async () => {
+    for (let i = 0; i < 3; i++) {
+      const connector = new DshConnector(config(), '/tmp');
+      await assert.rejects(() => connector.start());
+      const outcome = await connector.sendTurn(req('hi'), () => {});
+      assert.equal(outcome.reason, 'error');
+      await connector.stop();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  });
+});

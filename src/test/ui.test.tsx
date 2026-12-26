@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
 import React from 'react';
-import { renderToString } from 'ink';
+import { render as renderInk, renderToString } from 'ink';
 import { DiscussionEngine } from '../discussion.js';
 import { App } from '../ui/App.js';
+import { displayWidth } from '../util.js';
 import { FakeConnector, modelConfig, reply, waitFor, type TurnHandler } from './helpers.js';
 
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -33,6 +35,52 @@ function makeEngine(connectors: FakeConnector[], limit = 6): DiscussionEngine {
 
 function render(engine: DiscussionEngine, columns = 100): string {
   return stripAnsi(renderToString(<App engine={engine} />, { columns }));
+}
+
+interface Interactive {
+  frameCount: () => number;
+  lastFrame: () => string;
+  write: (keys: string) => void;
+  unmount: () => void;
+}
+
+function renderInteractive(engine: DiscussionEngine, columns = 80, rows = 24): Interactive {
+  const chunks: string[] = [];
+  const stdout = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(String(chunk));
+      cb();
+    },
+  }) as Writable & { columns: number; rows: number; isTTY: boolean };
+  stdout.columns = columns;
+  stdout.rows = rows;
+  stdout.isTTY = true;
+  const stdin = new PassThrough() as PassThrough & {
+    isTTY?: boolean;
+    setRawMode?: (mode: boolean) => void;
+    ref?: () => void;
+    unref?: () => void;
+  };
+  stdin.isTTY = true;
+  stdin.setRawMode = () => undefined;
+  stdin.ref = () => undefined;
+  stdin.unref = () => undefined;
+  const app = renderInk(<App engine={engine} />, {
+    stdin,
+    stdout,
+    stderr: stdout,
+    debug: true,
+    exitOnCtrlC: false,
+    patchConsole: false,
+  });
+  return {
+    frameCount: () => chunks.length,
+    lastFrame: () => stripAnsi(chunks[chunks.length - 1] ?? ''),
+    write: (keys: string) => {
+      stdin.write(keys);
+    },
+    unmount: () => app.unmount(),
+  };
 }
 
 test('ui: renders the frame, model footer, empty state and input line', () => {
@@ -256,4 +304,104 @@ test('ui: shows the auto-approve marker and marks auto-approved actions', async 
   await engine.submit('/new');
   out = render(engine);
   assert.ok(!/AUTO-APPROVE ON/.test(out));
+});
+
+test('ui: a long approval scrolls inside its panel and keeps the y/n prompt visible', async () => {
+  const lines = Array.from({ length: 42 }, (_, i) =>
+    i === 41 ? 'rm -rf /important' : `echo step-${i + 1}`,
+  );
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'approval', approvalId: 'ap-long', summary: `run: ${lines.join('\n')}` });
+    connector.onApproval = () => resolve({ reason: 'completed' });
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('run it');
+  await waitFor(() => engine.getState().pendingApproval?.id === 'ap-long');
+  const ui = renderInteractive(engine, 80, 24);
+  try {
+    await waitFor(() => ui.frameCount() > 2);
+    let frame = ui.lastFrame();
+    assert.ok(frame.split('\n').length <= 24, 'frame must fit the terminal height');
+    assert.match(frame, /\[y\]es \/ \[n\]o \+ Enter/);
+    assert.match(frame, /lines 1–\d+ of 42/);
+    assert.ok(!frame.includes('rm -rf /important'), 'hidden tail is not shown until scrolled');
+
+    const before = ui.frameCount();
+    ui.write('\x1b[6~'); // PgDn
+    await waitFor(() => ui.frameCount() > before);
+    frame = ui.lastFrame();
+    assert.ok(frame.split('\n').length <= 24);
+    assert.match(frame, /\[y\]es \/ \[n\]o \+ Enter/);
+    assert.ok(!frame.includes('rm -rf /important'));
+
+    const before2 = ui.frameCount();
+    ui.write('\x1b[6~'); // PgDn again
+    await waitFor(() => ui.frameCount() > before2);
+    frame = ui.lastFrame();
+    assert.ok(frame.split('\n').length <= 24);
+    assert.match(frame, /\[y\]es \/ \[n\]o \+ Enter/);
+    assert.ok(frame.includes('rm -rf /important'), 'scrolling reaches the hidden tail');
+  } finally {
+    await engine.interrupt();
+    await run;
+    ui.unmount();
+  }
+});
+
+test('ui: approval text with tabs and wide characters stays within the terminal width', async () => {
+  const summary = `run: echo\thello 中文 ${'x'.repeat(45)} rm -rf /important`;
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'approval', approvalId: 'ap-wide', summary });
+    connector.onApproval = () => resolve({ reason: 'completed' });
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('run it');
+  await waitFor(() => engine.getState().pendingApproval?.id === 'ap-wide');
+  const ui = renderInteractive(engine, 60, 30);
+  try {
+    await waitFor(() => ui.lastFrame().includes('中文'));
+    const frame = ui.lastFrame();
+    for (const line of frame.split('\n')) {
+      assert.ok(displayWidth(line) <= 60, `line too wide (${displayWidth(line)}): ${line}`);
+    }
+    const flat = frame.replace(/[│┌┐└┘├┤─]/g, '').replace(/\s+/g, ' ');
+    assert.ok(flat.includes('hello 中文'), `wide text kept: ${flat}`);
+    assert.ok(flat.includes('rm -rf /important'), `tail kept: ${flat}`);
+    assert.match(flat, /\[y\]es \/ \[n\]o \+ Enter/);
+  } finally {
+    await engine.interrupt();
+    await run;
+    ui.unmount();
+  }
+});
+
+test('ui: arrow keys scroll the chat and a hint appears while scrolled up', async () => {
+  const longReply = Array.from({ length: 40 }, (_, i) => `chat line ${i + 1}`).join('\n') + '\n[AGREE]';
+  const a = new FakeConnector('alpha', [reply(longReply)]);
+  const engine = makeEngine([a]);
+  await engine.submit('go');
+  const ui = renderInteractive(engine, 80, 16);
+  try {
+    await waitFor(() => ui.lastFrame().includes('chat line 40'));
+    assert.ok(!ui.lastFrame().includes('scrolled up — PgDn for newest'));
+
+    let before = ui.frameCount();
+    ui.write('\x1b[A'); // up arrow
+    await waitFor(() => ui.frameCount() > before);
+    let frame = ui.lastFrame();
+    assert.match(frame, /scrolled up — PgDn for newest/);
+    assert.ok(!frame.includes('chat line 40'), 'up arrow scrolls toward older lines');
+
+    // Down arrows in one burst scroll back to the newest line and restore follow mode.
+    before = ui.frameCount();
+    for (let i = 0; i < 20; i++) ui.write('\x1b[B');
+    await waitFor(() => ui.frameCount() > before && !ui.lastFrame().includes('scrolled up'));
+    frame = ui.lastFrame();
+    assert.ok(!frame.includes('scrolled up — PgDn for newest'));
+    assert.ok(frame.includes('chat line 40'));
+  } finally {
+    ui.unmount();
+  }
 });

@@ -47,12 +47,17 @@ npm test            # build, then run the test suite against scripted fake model
   discussion.
 - **Approvals.** When Claude Code asks for permission, the request waits for `y` or `n`,
   then Enter. Actions it doesn't ask about, such as those covered by allow rules in your
-  Claude settings, run without a prompt. If you don't want to answer every request, `/auto on`
-  approves tool requests automatically (off by default); the chat shows a warning and marks each
-  action `(auto-approved)`, the status bar shows `AUTO-APPROVE ON`, and `/auto off` restores
-  manual approval. Auto-approval never answers agent questions, and `/new` turns it off.
-  `dsh` never asks. Text you type while a discussion is running is queued and delivered after
-  the current turn.
+  Claude settings, run without a prompt. The approval panel shows the full command or edit
+  preview; when a request is taller than the screen, it scrolls inside the panel and the
+  `y`/`n` prompt stays pinned, with a line count telling you how much is hidden. If you don't
+  want to answer every request, `/auto on` approves tool requests automatically (off by
+  default); the chat shows a warning and marks each action `(auto-approved)`, the status bar
+  shows `AUTO-APPROVE ON`, and `/auto off` restores manual approval. Auto-approval never
+  answers agent questions, and `/new` turns it off. `dsh` never asks. Text you type while a
+  discussion is running is queued and delivered after the current turn.
+- **Keys.** `↑`/`↓` scroll the chat three lines; `PgUp`/`PgDn` scroll a page. When the view is
+  scrolled up, the footer shows `scrolled up — PgDn for newest`. While a long approval is open,
+  the same keys scroll the approval instead.
 - **Project instructions.** The nearest `AGENTS.md` (from the working folder up to the git
   root) is included in each model's introduction, so every model, including plain API models,
   follows the same project rules.
@@ -67,25 +72,26 @@ npm test            # build, then run the test suite against scripted fake model
 ## Models
 
 Configuration lives in `~/.config/collab/config.json`. A default is created on first run with
-`claude` and `deepseek`. Example:
+`claude` enabled and `dsh` and `qwen` (a local Ollama example) disabled. Example:
 
 ```json
 {
   "turnLimit": 6,
   "models": [
-    { "name": "claude",   "type": "claude-code", "command": "claude" },
-    { "name": "deepseek", "type": "claude-code", "command": "claude-deepseek" },
-    { "name": "dsh",      "type": "dsh", "enabled": false },
-    { "name": "qwen",     "type": "openai", "enabled": false,
-      "baseUrl": "http://localhost:11434/v1", "model": "qwen", "apiKeyEnv": "QWEN_API_KEY" }
+    { "name": "claude", "type": "claude-code", "command": "claude" },
+    { "name": "dsh",    "type": "dsh", "enabled": false },
+    { "name": "qwen",   "type": "openai", "enabled": false,
+      "baseUrl": "http://localhost:11434/v1", "model": "qwen" }
   ]
 }
 ```
 
-Names are unique, lowercase, and may not be `you`, `owner` or `all`. `claude-deepseek` is
-your own wrapper that runs Claude Code against DeepSeek's API; it isn't included. If you
-don't have one, remove that entry or set `"enabled": false`. API keys are read from the
-environment variables named by `apiKeyEnv` and are never stored in the config.
+To add another Claude Code-launched model, add an entry like
+`{ "name": "deepseek", "type": "claude-code", "command": "claude-deepseek" }`.
+`claude-deepseek` is your own wrapper that runs Claude Code against DeepSeek's API; it isn't
+included. Names are unique, lowercase, and may not be `you`, `owner` or `all`. API keys are
+optional: when `apiKeyEnv` names an environment variable that is set, its value is sent as a
+bearer token; it is never stored in the config. Local endpoints such as Ollama need no key.
 
 ### Connectors
 

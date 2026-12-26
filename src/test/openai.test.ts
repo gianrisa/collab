@@ -147,12 +147,12 @@ test('openai connector streams deltas and sends system intro plus labelled room 
   }
 });
 
-test('openai connector start reports missing API key or configuration as unavailable-worthy errors', async () => {
+test('openai connector starts without an API key (local endpoints) but reports missing configuration', async () => {
   const old = process.env.COLLAB_OPENAI_MISSING_KEY;
   delete process.env.COLLAB_OPENAI_MISSING_KEY;
   try {
     const noKey = new OpenAIConnector(model({ apiKeyEnv: 'COLLAB_OPENAI_MISSING_KEY' }), '/tmp');
-    await assert.rejects(() => noKey.start(), /COLLAB_OPENAI_MISSING_KEY is not set/);
+    await noKey.start();
     const noBase = new OpenAIConnector(model({ baseUrl: '' }), '/tmp');
     await assert.rejects(() => noBase.start(), /baseUrl/);
     const noModel = new OpenAIConnector(model({ model: '' }), '/tmp');

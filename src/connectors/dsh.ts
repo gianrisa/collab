@@ -122,6 +122,13 @@ export class DshConnector implements Connector {
       child.on('error', (err) => {
         if (spawned) this.stderrTail.push(`process error: ${err.message}`);
       });
+      // A runtime that exits at once makes writes to stdin fail with EPIPE;
+      // without these handlers the room crashes.
+      child.stdin.on('error', (err) => {
+        if (gen === this.generation) this.stderrTail.push(`stdin error: ${err.message}`);
+      });
+      child.stdout.on('error', () => undefined);
+      child.stderr.on('error', () => undefined);
 
       const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
       rl.on('line', (line) => {

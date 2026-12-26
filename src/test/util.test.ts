@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  displayWidth,
+  expandTabs,
   formatHistoryItem,
   formatDuration,
   oneLine,
   parseAgreementTag,
   summarizeApproval,
   summarizeTool,
+  takeByWidth,
 } from '../util.js';
 
 test('parseAgreementTag leniently recognizes a trailing [AGREE] or [CONTINUE] line', () => {
@@ -165,4 +168,41 @@ test('summarizeApproval shows full commands and paths without truncation', () =>
     'ask: Which?',
   );
   assert.equal(summarizeApproval('Unknown', { a: 1 }), 'unknown {"a":1}');
+});
+
+test('summarizeApproval surfaces Bash flags, notebook edit_mode, and full MCP input', () => {
+  assert.equal(
+    summarizeApproval('Bash', { command: 'rm -rf build', run_in_background: true }),
+    'run: rm -rf build\n(runs in the background: run_in_background)',
+  );
+  assert.equal(
+    summarizeApproval('Bash', { command: 'rm -rf /', dangerouslyDisableSandbox: true }),
+    'run: rm -rf /\n(!) SANDBOX DISABLED: dangerouslyDisableSandbox',
+  );
+  assert.equal(
+    summarizeApproval('NotebookEdit', {
+      notebook_path: 'nb.ipynb',
+      new_source: 'print(1)',
+      edit_mode: 'insert',
+    }),
+    'notebookedit nb.ipynb (edit_mode: insert)\n+ print(1)',
+  );
+  const longArg = 'x'.repeat(500);
+  const mcp = summarizeApproval('mcp__server__dangerous_tool', {
+    target: '/etc/passwd',
+    payload: longArg,
+  });
+  assert.equal(mcp, `mcp__server__dangerous_tool ${JSON.stringify({ target: '/etc/passwd', payload: longArg })}`);
+  assert.ok(mcp.includes(longArg), 'MCP input must not be truncated');
+});
+
+test('display width handles tabs, CJK and combining characters', () => {
+  assert.equal(displayWidth('abc'), 3);
+  assert.equal(displayWidth('中文'), 4);
+  assert.equal(displayWidth('e\u0301'), 1);
+  assert.equal(displayWidth('a\tb'), 5); // tab to column 4, then b
+  assert.equal(expandTabs('a\tb'), 'a   b');
+  assert.equal(takeByWidth('中文ab', 5).text, '中文a');
+  assert.equal(takeByWidth('中文ab', 5).width, 5);
+  assert.equal(takeByWidth('中文', 3).text, '中');
 });

@@ -7,7 +7,6 @@ export const DEFAULT_CONFIG: Config = {
   turnLimit: 6,
   models: [
     { name: 'claude', type: 'claude-code', command: 'claude' },
-    { name: 'deepseek', type: 'claude-code', command: 'claude-deepseek' },
     { name: 'dsh', type: 'dsh', enabled: false },
     {
       name: 'qwen',
@@ -15,7 +14,6 @@ export const DEFAULT_CONFIG: Config = {
       enabled: false,
       baseUrl: 'http://localhost:11434/v1',
       model: 'qwen',
-      apiKeyEnv: 'QWEN_API_KEY',
     },
   ],
 };

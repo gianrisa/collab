@@ -97,7 +97,7 @@ const HELP_TEXT = [
   '  @all ...         same as unaddressed',
   '  y + Enter / n + Enter  approve or deny a pending tool request',
   '  Esc              first cancel a pending request, then interrupt the speaker and stop the discussion',
-  '  PgUp/PgDn        scroll the chat',
+  '  ↑/↓, PgUp/PgDn   scroll the chat (or a long approval)',
   '  Ctrl+C twice     quit and stop agents',
 ].join('\n');
 

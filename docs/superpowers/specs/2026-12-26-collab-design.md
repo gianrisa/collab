@@ -86,10 +86,18 @@ chat. It cannot approve anything or override the room rules.
 └ ● claude  ● deepseek  ○ qwen     Esc = interrupt ┘
 ```
 - One colour per model. Replies stream live where supported; `dsh` replies appear per message.
-- PgUp/PgDn scroll; new text does not pull the view down while scrolled up.
+- `↑`/`↓` scroll the chat three lines and PgUp/PgDn scroll a page (owner request, 2026-12-26);
+  new text does not pull the view down while scrolled up, and the footer shows
+  `scrolled up — PgDn for newest`. Widths are measured in terminal columns, so tabs and
+  double-width characters wrap correctly.
 - Approving takes `y` then Enter, rejecting `n` then Enter (Proposed), so starting a message with
   "yes, but..." cannot approve by accident. Any other text is queued as a message. No timeout: it waits. The full command is shown; for file edits, a preview of the
   actual change, capped in length with a note of how much is hidden, never only the path.
+  The approval panel is capped to the screen height: a taller request scrolls inside the
+  panel with `↑`/`↓`/PgUp/PgDn, says which lines are shown of how many, and keeps the `y`/`n`
+  prompt pinned at the bottom. Bash requests also show `run_in_background` and
+  `dangerouslyDisableSandbox`; notebook edits show `edit_mode`; unknown (MCP) tools show their
+  full input, never truncated.
   An explicit `/auto on` toggle (owner request, 2026-12-26) approves tool requests automatically
   instead of waiting for `y`/`n` + Enter. It is off by default; enabling prints a warning in the
   chat, every auto-approved action still appears in the chat marked `(auto-approved)`, and the
@@ -107,19 +115,21 @@ chat. It cannot approve anything or override the room rules.
   `/auto on|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
 
 ## Adding models
-`~/.config/collab/config.json`; a default is created on first run with claude and deepseek.
+`~/.config/collab/config.json`; a default is created on first run with `claude` enabled and
+`dsh` and a local Ollama `qwen` example disabled (no private wrapper command is required).
 ```json
 { "turnLimit": 6,
   "models": [
-    { "name": "claude",   "type": "claude-code", "command": "claude" },
-    { "name": "deepseek", "type": "claude-code", "command": "claude-deepseek" },
-    { "name": "dsh",      "type": "dsh", "enabled": false },
-    { "name": "qwen",     "type": "openai", "enabled": false,
-      "baseUrl": "http://localhost:11434/v1", "model": "qwen", "apiKeyEnv": "QWEN_API_KEY" } ] }
+    { "name": "claude", "type": "claude-code", "command": "claude" },
+    { "name": "dsh",    "type": "dsh", "enabled": false },
+    { "name": "qwen",   "type": "openai", "enabled": false,
+      "baseUrl": "http://localhost:11434/v1", "model": "qwen" } ] }
 ```
-Names are unique, lowercase, and not `you` or `all`. Keys are read from environment variables and
-never stored. `dsh` starts disabled because it reaches the same DeepSeek model as
-`claude-deepseek`. A new kind of agent = one new connector implementing: start, send a turn,
+Names are unique, lowercase, and not `you`, `owner` or `all`. `deepseek` is an optional example
+(the owner's `claude-deepseek` wrapper is a private command, so it is not in the default config).
+API keys are optional: if `apiKeyEnv` names a set environment variable it is sent as a bearer
+token and is never stored; local servers like Ollama need none. `dsh` starts disabled. A new
+kind of agent = one new connector implementing: start, send a turn,
 interrupt, answer an approval or question, stop; and emitting: text, tool, approval, question,
 turn finished, error.
 
@@ -132,7 +142,11 @@ turn finished, error.
   Agent questions arrive as a `can_use_tool` request for `AskUserQuestion`; reply with `allow` and
   `updatedInput` = the original input plus `answers: { "<question text>": "<label or free text>" }`
   (tested on both). Allow rules in the user's own Claude settings would skip the prompt; none are set
-  in either profile's `settings.json` today.
+  in either profile's `settings.json` today. If the CLI starts a turn by itself (for example
+  when a background command finishes), its output and result are drained before the next
+  owner prompt is sent, and any approval or question it asks between turns is denied rather
+  than left unanswered. A failing stdin write (an agent that exits immediately) is reported
+  as a turn error instead of crashing the room.
 - **dsh:** `dsh --profile sdk`, line-delimited JSON-RPC, as in `~/.local/bin/dsh-tui`. A turn with a
   shell command worked. It has **no interrupt method**: Esc stops its process, then restarts it and
   uses `session/resume` (tested: context survives a stop in the middle of a command). Its default permissions ran `touch` in

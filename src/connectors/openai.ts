@@ -36,9 +36,8 @@ export class OpenAIConnector implements Connector {
   async start(): Promise<void> {
     if (!this.model.baseUrl) throw new Error(`${this.name}: baseUrl is not configured`);
     if (!this.model.model) throw new Error(`${this.name}: model is not configured`);
-    if (this.model.apiKeyEnv && !process.env[this.model.apiKeyEnv]) {
-      throw new Error(`${this.name}: environment variable ${this.model.apiKeyEnv} is not set`);
-    }
+    // An API key is optional: local servers such as Ollama need none. When
+    // apiKeyEnv is set and present in the environment, it is sent as a bearer token.
   }
 
   async sendTurn(request: TurnRequest, emit: TurnEmit): Promise<TurnOutcome> {

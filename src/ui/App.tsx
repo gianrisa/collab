@@ -10,7 +10,7 @@ import type {
   QuestionEntry,
   RoomState,
 } from '../types.js';
-import { formatDuration } from '../util.js';
+import { displayWidth, expandTabs, formatDuration, takeByWidth } from '../util.js';
 
 interface Segment {
   text: string;
@@ -34,17 +34,38 @@ function modelColor(state: RoomState, name: string): string {
 function wrapText(text: string, width: number): string[] {
   const w = Math.max(1, width);
   const out: string[] = [];
-  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+  for (const rawLine of expandTabs(String(text ?? '')).split(/\r?\n/)) {
     if (rawLine === '') {
       out.push('');
       continue;
     }
     let remaining = rawLine;
-    while (remaining.length > w) {
-      let cut = remaining.lastIndexOf(' ', w);
-      if (cut <= 0) cut = w;
-      out.push(remaining.slice(0, cut));
-      remaining = remaining.slice(cut).replace(/^ /, '');
+    while (displayWidth(remaining) > w) {
+      let cutIdx = 0;
+      let cutWidth = 0;
+      let spaceIdx = -1;
+      let spaceWidth = 0;
+      for (const ch of remaining) {
+        const cw = ch === '\t' ? 4 - (cutWidth % 4) : displayWidth(ch);
+        if (cutWidth + cw > w) break;
+        cutIdx += ch.length;
+        cutWidth += cw;
+        if (ch === ' ') {
+          spaceIdx = cutIdx;
+          spaceWidth = cutWidth;
+        }
+      }
+      if (cutIdx === 0) {
+        // A single wide character wider than the available columns: still make progress.
+        const first = [...remaining][0] ?? '';
+        cutIdx = first.length;
+        cutWidth = displayWidth(first);
+      }
+      // Prefer breaking at a space, unless it would leave the line empty.
+      const breakAt = spaceIdx > 0 ? spaceIdx : cutIdx;
+      out.push(remaining.slice(0, breakAt));
+      remaining = remaining.slice(breakAt).replace(/^ /, '');
+      void spaceWidth;
     }
     out.push(remaining);
   }
@@ -58,8 +79,8 @@ function prefixedLines(
   width: number,
   textSeg: Omit<Segment, 'text'>,
 ): VisualLine[] {
-  const prefixLen = firstPrefix.text.length;
-  const contLen = continuationPrefix.length;
+  const prefixLen = displayWidth(firstPrefix.text);
+  const contLen = displayWidth(continuationPrefix);
   const avail = Math.max(4, width - Math.max(prefixLen, contLen));
   const wrapped = wrapText(text, avail);
   return wrapped.map((line, i) => {
@@ -72,6 +93,10 @@ function prefixedLines(
     if (line) segs.push({ ...textSeg, text: line });
     return segs;
   });
+}
+
+function lineWidth(line: VisualLine): number {
+  return line.reduce((n, s) => n + displayWidth(s.text), 0);
 }
 
 function labelFor(state: RoomState): number {
@@ -99,8 +124,8 @@ function assistantLines(
     markers.push({ text: `  · ${formatDuration(entry.elapsedMs)}`, dim: true });
   }
   if (markers.length) {
-    const lastLen = last.reduce((n, s) => n + s.text.length, 0);
-    const markerLen = markers.reduce((n, s) => n + s.text.length, 0);
+    const lastLen = lineWidth(last);
+    const markerLen = markers.reduce((n, s) => n + displayWidth(s.text), 0);
     if (last[last.length - 1]?.text?.trim() === '') {
       last.splice(last.length - 1, 1, ...markers);
     } else if (lastLen + markerLen > width) {
@@ -209,14 +234,15 @@ function entryLines(state: RoomState, entry: ChatEntry, width: number, labelWidt
 }
 
 function truncatePlain(text: string, width: number): string {
-  if (text.length <= width) return text;
-  if (width <= 1) return text.slice(0, Math.max(0, width));
-  return text.slice(0, width - 1) + '…';
+  if (displayWidth(text) <= width) return text;
+  if (width <= 1) return takeByWidth(text, Math.max(0, width)).text;
+  return takeByWidth(text, width - 1).text + '…';
 }
 
 function padPlain(text: string, width: number): string {
-  if (text.length >= width) return text.slice(0, width);
-  return text + ' '.repeat(width - text.length);
+  const w = displayWidth(text);
+  if (w >= width) return takeByWidth(text, width).text;
+  return text + ' '.repeat(width - w);
 }
 
 function renderSegments(segs: Segment[], key: string): React.ReactNode {
@@ -251,12 +277,14 @@ export function App({ engine }: AppProps): React.ReactElement {
   const [input, setInput] = useState('');
   const [cursor, setCursor] = useState(0);
   const [scroll, setScroll] = useState<{ follow: boolean; top: number }>({ follow: true, top: 0 });
+  const [approvalScroll, setApprovalScroll] = useState(0);
   const [now, setNow] = useState(() => Date.now());
   const [ctrlCWarn, setCtrlCWarn] = useState(false);
   const ctrlCTimer = useRef<NodeJS.Timeout | null>(null);
   const quitting = useRef(false);
   const totalLinesRef = useRef(0);
   const chatHeightRef = useRef(1);
+  const approvalPanelRef = useRef({ overflow: false, contentRows: 1, maxScroll: 0 });
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -295,19 +323,77 @@ export function App({ engine }: AppProps): React.ReactElement {
 
   const labelWidth = useMemo(() => labelFor(state), [state.models]);
 
-  // Build approval lines for the current pending approval (full text, wrapped).
-  const approvalLines: VisualLine[] = useMemo(() => {
-    const a = state.pendingApproval;
-    if (!a) return [];
-    const color = modelColor(state, a.model);
-    const text = `! ${a.model} wants to ${a.summary}    [y]es / [n]o + Enter`;
-    const wrapped = wrapText(text, innerWidth);
+  // Build the pending approval panel: its summary lines plus a pinned y/n
+  // prompt. When the summary is taller than the screen allows, it scrolls
+  // inside the panel instead of pushing the prompt (or the bottom of the
+  // request) off screen.
+  const pendingApproval = state.pendingApproval;
+  const approvalId = pendingApproval?.id ?? '';
+  useEffect(() => {
+    setApprovalScroll(0);
+  }, [approvalId]);
+
+  const approvalSummary: VisualLine[] = useMemo(() => {
+    if (!pendingApproval) return [];
+    const color = modelColor(state, pendingApproval.model);
+    const wrapped = wrapText(
+      `! ${pendingApproval.model} wants to ${pendingApproval.summary}`,
+      innerWidth,
+    );
     return wrapped.map((line, i) => [
       { text: line, color: i === 0 ? color : 'yellow', bold: i === 0 },
     ]);
-  }, [state.pendingApproval, state.models, innerWidth]);
+  }, [pendingApproval, state.models, innerWidth]);
 
-  const fixedRows = 1 + 1 + 1 + 1 + (approvalLines.length > 0 ? 1 + approvalLines.length : 0);
+  const maxPanelRows = Math.max(3, totalRows - 6);
+  let approvalVisible: VisualLine[] = [];
+  let approvalFooter: VisualLine[] = [];
+  let approvalOverflow = false;
+  let approvalContentRows = 1;
+  if (pendingApproval) {
+    const totalSummary = approvalSummary.length;
+    const promptText = '[y]es / [n]o + Enter';
+    const plainPromptRows = wrapText(promptText, innerWidth).length;
+    approvalOverflow = totalSummary + plainPromptRows > maxPanelRows;
+    if (!approvalOverflow) {
+      approvalVisible = approvalSummary;
+      approvalFooter = wrapText(promptText, innerWidth).map((line) => [
+        { text: line, color: 'yellow', bold: true },
+      ]);
+    } else {
+      approvalContentRows = Math.max(1, maxPanelRows - 2);
+      let approvalStart = 0;
+      for (let pass = 0; pass < 3; pass++) {
+        approvalStart = Math.min(
+          Math.max(0, approvalScroll),
+          Math.max(0, totalSummary - approvalContentRows),
+        );
+        const end = Math.min(totalSummary, approvalStart + approvalContentRows);
+        const note = `lines ${approvalStart + 1}–${end} of ${totalSummary} · PgUp/PgDn to scroll · ${promptText}`;
+        approvalFooter = wrapText(note, innerWidth).map((line) => [
+          { text: line, color: 'yellow', bold: true },
+        ]);
+        const nextRows = Math.max(1, maxPanelRows - approvalFooter.length);
+        if (nextRows === approvalContentRows) break;
+        approvalContentRows = nextRows;
+      }
+      approvalStart = Math.min(
+        Math.max(0, approvalScroll),
+        Math.max(0, totalSummary - approvalContentRows),
+      );
+      approvalVisible = approvalSummary.slice(approvalStart, approvalStart + approvalContentRows);
+    }
+  }
+  const approvalPanelRows = pendingApproval
+    ? approvalVisible.length + approvalFooter.length
+    : 0;
+  approvalPanelRef.current = {
+    overflow: approvalOverflow,
+    contentRows: approvalContentRows,
+    maxScroll: Math.max(0, approvalSummary.length - approvalContentRows),
+  };
+
+  const fixedRows = 1 + 1 + 1 + 1 + (pendingApproval ? 1 + approvalPanelRows : 0);
   const chatHeight = Math.max(1, totalRows - fixedRows);
   chatHeightRef.current = chatHeight;
 
@@ -397,7 +483,7 @@ export function App({ engine }: AppProps): React.ReactElement {
     `collab ─ ${shortCwd} ─ turn ${state.turn}/${state.limit}`,
     Math.max(10, cols - 4),
   );
-  const headerFill = Math.max(0, cols - titleText.length - 4);
+  const headerFill = Math.max(0, cols - displayWidth(titleText) - 4);
 
   // Footer.
   const footerStatus: Segment[] = [];
@@ -416,6 +502,9 @@ export function App({ engine }: AppProps): React.ReactElement {
   if (state.queued.length > 0) {
     footerStatus.push({ text: `  · ${state.queued.length} queued`, color: 'yellow' });
   }
+  if (!scroll.follow) {
+    footerStatus.push({ text: '  · scrolled up — PgDn for newest', color: 'yellow' });
+  }
   if (state.turnStartedAt) {
     footerStatus.push({
       text: `  · ${formatDuration(Math.max(0, now - state.turnStartedAt))}`,
@@ -431,7 +520,7 @@ export function App({ engine }: AppProps): React.ReactElement {
   } else {
     footerStatus.push({ text: '  Enter = send', dim: true });
   }
-  const statusLen = footerStatus.reduce((n, s) => n + s.text.length, 0);
+  const statusLen = footerStatus.reduce((n, s) => n + displayWidth(s.text), 0);
   const maxStatusLen = Math.max(1, cols - 6);
   let footerSegments = footerStatus;
   if (statusLen > maxStatusLen) {
@@ -439,13 +528,32 @@ export function App({ engine }: AppProps): React.ReactElement {
     footerSegments = [];
     let used = 0;
     for (const seg of footerStatus) {
-      if (used + seg.text.length > maxStatusLen) break;
+      if (used + displayWidth(seg.text) > maxStatusLen) break;
       footerSegments.push(seg);
-      used += seg.text.length;
+      used += displayWidth(seg.text);
     }
   }
-  const shownStatusLen = footerSegments.reduce((n, s) => n + s.text.length, 0);
+  const shownStatusLen = footerSegments.reduce((n, s) => n + displayWidth(s.text), 0);
   const footerFill = Math.max(0, cols - shownStatusLen - 4);
+
+  const handleScrollKeys = (dir: -1 | 1, page: boolean): void => {
+    const panel = approvalPanelRef.current;
+    if (panel.overflow) {
+      const step = page ? Math.max(1, panel.contentRows - 1) : 3;
+      setApprovalScroll((cur) => Math.min(panel.maxScroll, Math.max(0, cur + dir * step)));
+      return;
+    }
+    const currentLines = totalLinesRef.current;
+    const h = chatHeightRef.current;
+    const max = Math.max(0, currentLines - h);
+    const step = page ? Math.max(1, h - 1) : 3;
+    setScroll((s) => {
+      const curTop = s.follow ? max : Math.min(s.top, max);
+      const nextTop = Math.min(max, Math.max(0, curTop + dir * step));
+      if (nextTop >= max) return { follow: true, top: max };
+      return { follow: false, top: nextTop };
+    });
+  };
 
   useInput((rawInput, key) => {
     if (key.ctrl && rawInput === 'c') {
@@ -468,27 +576,19 @@ export function App({ engine }: AppProps): React.ReactElement {
       return;
     }
     if (key.pageUp) {
-      const current = stateRef.current;
-      const currentLines = totalLinesRef.current;
-      const h = chatHeightRef.current;
-      const max = Math.max(0, currentLines - h);
-      setScroll((s) => {
-        const curTop = s.follow ? max : Math.min(s.top, max);
-        const nextTop = Math.max(0, curTop - Math.max(1, h - 1));
-        return { follow: false, top: nextTop };
-      });
+      handleScrollKeys(-1, true);
       return;
     }
     if (key.pageDown) {
-      const currentLines = totalLinesRef.current;
-      const h = chatHeightRef.current;
-      const max = Math.max(0, currentLines - h);
-      setScroll((s) => {
-        const curTop = s.follow ? max : Math.min(s.top, max);
-        const nextTop = curTop + Math.max(1, h - 1);
-        if (nextTop >= max) return { follow: true, top: max };
-        return { follow: false, top: nextTop };
-      });
+      handleScrollKeys(1, true);
+      return;
+    }
+    if (key.upArrow) {
+      handleScrollKeys(-1, false);
+      return;
+    }
+    if (key.downArrow) {
+      handleScrollKeys(1, false);
       return;
     }
 
@@ -543,7 +643,6 @@ export function App({ engine }: AppProps): React.ReactElement {
       return;
     }
     if (key.tab) return;
-    if (key.upArrow || key.downArrow) return;
     if (key.ctrl || key.meta || key.super || key.hyper) return;
     if (rawInput) {
       const cleaned = rawInput.replace(/[\r\n\t]/g, ' ').replace(/[\x00-\x1f\x7f]/g, '');
@@ -570,7 +669,7 @@ export function App({ engine }: AppProps): React.ReactElement {
       ]);
       continue;
     }
-    const plainLen = line.reduce((n, s) => n + s.text.length, 0);
+    const plainLen = lineWidth(line);
     const segs: Segment[] = [
       { text: '│ ', color: 'gray' },
       ...line.map((s) => ({ ...s })),
@@ -579,10 +678,10 @@ export function App({ engine }: AppProps): React.ReactElement {
     ];
     renderedRows.push(segs);
   }
-  if (approvalLines.length > 0) {
+  if (pendingApproval) {
     renderedRows.push([{ text: '├' + '─'.repeat(cols - 2) + '┤', color: 'gray' }]);
-    for (const aline of approvalLines) {
-      const plainLen = aline.reduce((n, s) => n + s.text.length, 0);
+    for (const aline of [...approvalVisible, ...approvalFooter]) {
+      const plainLen = lineWidth(aline);
       renderedRows.push([
         { text: '│ ', color: 'gray' },
         ...aline,
@@ -593,7 +692,7 @@ export function App({ engine }: AppProps): React.ReactElement {
   }
   renderedRows.push([{ text: '├' + '─'.repeat(cols - 2) + '┤', color: 'gray' }]);
   {
-    const plainLen = inputSegments.reduce((n, s) => n + (s as any).text.length, 0);
+    const plainLen = inputSegments.reduce((n, s) => n + displayWidth((s as any).text), 0);
     renderedRows.push([
       { text: '│ ', color: 'gray' },
       ...inputSegments.map((s) => ({ ...(s as Segment) })),

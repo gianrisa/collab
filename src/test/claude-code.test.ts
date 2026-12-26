@@ -381,3 +381,42 @@ test('claude-code: missing executable fails start and sendTurn reports unavailab
   await connector.stop();
   await sleep(0);
 });
+
+test('claude-code: an agent that exits right after start does not crash and reports an error', async () => {
+  await withScenario('exit-immediately', async ({ events }) => {
+    for (let i = 0; i < 3; i++) {
+      const connector = new ClaudeCodeConnector(config(), '/tmp');
+      await connector.start();
+      const outcome = await connector.sendTurn(req('hello'), (ev) => events.push(ev));
+      assert.equal(outcome.reason, 'error');
+      assert.match(outcome.error || '', /exited|stdin|failed to start/);
+      await connector.stop();
+      await sleep(10);
+    }
+  });
+});
+
+test('claude-code: a background turn between requests does not shift the next reply', async () => {
+  await withScenario('background', async ({ events, readLog }) => {
+    const connector = new ClaudeCodeConnector(config(), '/tmp');
+    await connector.start();
+    const first = await connector.sendTurn(req('first'), (ev) => events.push(ev));
+    assert.equal(first.reason, 'completed');
+    // The fake starts an unsolicited background turn shortly after turn 1.
+    await sleep(40);
+    const second = await connector.sendTurn(req('second'), (ev) => events.push(ev));
+    assert.equal(second.reason, 'completed');
+    await connector.stop();
+
+    const text = events
+      .filter((e) => e.type === 'text_delta')
+      .map((e) => (e as any).text)
+      .join('');
+    assert.equal(text, 'first answer\n[AGREE]second answer\n[AGREE]');
+    assert.ok(!text.includes('background update'), 'background output must not leak into a turn');
+    // The second prompt was only written after the background turn's result.
+    const turns = readLog().filter((l) => l.event === 'turn');
+    assert.equal(turns.length, 2);
+    assert.equal(turns[1].text, 'second');
+  });
+});

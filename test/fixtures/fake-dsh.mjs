@@ -36,6 +36,11 @@ function sessionEvent(event) {
 
 log('spawn');
 
+if (scenario === 'exit-immediately') {
+  process.stderr.write('not logged in\n');
+  process.exit(1);
+}
+
 function handleQuery(params) {
   if (scenario === 'basic') {
     sessionEvent({

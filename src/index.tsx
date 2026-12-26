@@ -23,7 +23,7 @@ Keys:
   @name / @all    address specific models or everyone
   y / n + Enter   approve or deny a pending tool request (y or n, then Enter)
   Esc             first cancel a pending request; again interrupts the discussion
-  PgUp / PgDn     scroll the chat
+  ↑ / ↓, PgUp / PgDn  scroll the chat (or a long approval)
   Ctrl+C twice    quit and stop agents collab started
 
 Commands: /help /models /on <name> /off <name> /limit <n> /continue /auto on|off /new /quit`;

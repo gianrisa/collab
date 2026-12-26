@@ -15,7 +15,7 @@ function tempDir(): string {
   return mkdtempSync(path.join(os.tmpdir(), 'collab-config-test-'));
 }
 
-test('first run creates the default config with claude and deepseek on, dsh and qwen off', () => {
+test('first run creates a default config with claude on, dsh and qwen off', () => {
   const dir = tempDir();
   try {
     const configPath = path.join(dir, 'nested', 'config.json');
@@ -29,11 +29,12 @@ test('first run creates the default config with claude and deepseek on, dsh and 
       loaded.config.models.map((m) => ({ name: m.name, type: m.type, enabled: m.enabled ?? true })),
       [
         { name: 'claude', type: 'claude-code', enabled: true },
-        { name: 'deepseek', type: 'claude-code', enabled: true },
         { name: 'dsh', type: 'dsh', enabled: false },
         { name: 'qwen', type: 'openai', enabled: false },
       ],
     );
+    // The default local endpoint (Ollama) needs no API key.
+    assert.equal(loaded.config.models[2].apiKeyEnv, undefined);
     // Owner-only config file and directory.
     assert.equal(statSync(configPath).mode & 0o777, 0o600);
     assert.equal(statSync(path.dirname(configPath)).mode & 0o077, 0);

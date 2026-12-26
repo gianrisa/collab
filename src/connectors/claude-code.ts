@@ -60,6 +60,10 @@ export class ClaudeCodeConnector implements Connector {
   private pendingQuestions = new Map<string, PendingQuestion>();
   private controlCounter = 0;
   private starting: Promise<void> | null = null;
+  /** True while the CLI is running a turn it started on its own (e.g. a background task finished). */
+  private unsolicitedActive = false;
+  private unsolicitedWaiters: (() => void)[] = [];
+  private preTurnInterrupted = false;
 
   constructor(model: ModelConfig, cwd: string) {
     this.model = model;
@@ -119,6 +123,13 @@ export class ClaudeCodeConnector implements Connector {
       child.on('error', (err) => {
         if (spawned) this.stderrTail.push(`process error: ${err.message}`);
       });
+      // An agent that exits at once (for example, not logged in) makes writes
+      // to stdin fail with EPIPE; without these handlers the room crashes.
+      child.stdin.on('error', (err) => {
+        if (gen === this.generation) this.stderrTail.push(`stdin error: ${err.message}`);
+      });
+      child.stdout.on('error', () => undefined);
+      child.stderr.on('error', () => undefined);
 
       const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
       rl.on('line', (line) => {
@@ -144,6 +155,7 @@ export class ClaudeCodeConnector implements Connector {
         const wasRestart = this.restartingTurn;
         this.child = null;
         this.restartingTurn = false;
+        this.finishUnsolicited();
         if (wasStopping) return;
         const tail = this.stderrTail.slice(-6).join('\n');
         const why = signal ? `signal ${signal}` : `code ${code}`;
@@ -174,6 +186,25 @@ export class ClaudeCodeConnector implements Connector {
     }
   }
 
+  private markUnsolicited(): void {
+    if (this.currentTurn) return;
+    this.unsolicitedActive = true;
+  }
+
+  /** Clear any unsolicited turn state and wake sendTurn() waiters. */
+  private finishUnsolicited(): void {
+    if (!this.unsolicitedActive) return;
+    this.unsolicitedActive = false;
+    const waiters = this.unsolicitedWaiters;
+    this.unsolicitedWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  private waitForUnsolicited(): Promise<void> {
+    if (!this.unsolicitedActive) return Promise.resolve();
+    return new Promise<void>((resolve) => this.unsolicitedWaiters.push(resolve));
+  }
+
   private emitText(text: string): void {
     if (!text || !this.currentTurn) return;
     this.currentTurn.textEmitted = true;
@@ -195,10 +226,16 @@ export class ClaudeCodeConnector implements Connector {
       case 'system': {
         if (msg.subtype === 'init' && typeof msg.session_id === 'string') {
           this.sessionId = msg.session_id;
+        } else if (msg.subtype === 'status' && msg.status === 'requesting') {
+          this.markUnsolicited();
         }
         return;
       }
       case 'stream_event': {
+        if (!this.currentTurn) {
+          this.markUnsolicited();
+          return;
+        }
         const ev = msg.event;
         if (ev?.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && typeof ev.delta.text === 'string') {
           this.streamedSinceAssistant = true;
@@ -208,6 +245,11 @@ export class ClaudeCodeConnector implements Connector {
       }
       case 'assistant': {
         if (typeof msg.session_id === 'string') this.sessionId = msg.session_id;
+        if (!this.currentTurn) {
+          this.markUnsolicited();
+          this.streamedSinceAssistant = false;
+          return;
+        }
         const content = msg.message?.content;
         if (Array.isArray(content) && this.currentTurn) {
           for (const block of content) {
@@ -230,6 +272,10 @@ export class ClaudeCodeConnector implements Connector {
       }
       case 'user': {
         if (typeof msg.session_id === 'string') this.sessionId = msg.session_id;
+        if (!this.currentTurn) {
+          this.markUnsolicited();
+          return;
+        }
         const content = msg.message?.content;
         if (Array.isArray(content) && this.currentTurn) {
           for (const block of content) {
@@ -254,7 +300,13 @@ export class ClaudeCodeConnector implements Connector {
       case 'result': {
         if (typeof msg.session_id === 'string') this.sessionId = msg.session_id;
         const turn = this.currentTurn;
-        if (!turn) return;
+        if (!turn) {
+          // A turn the CLI started on its own (e.g. a finished background
+          // task) ended while idle; drop it instead of pairing it with the
+          // owner's next message.
+          this.finishUnsolicited();
+          return;
+        }
         const wasRestart = this.restartingTurn;
         if (turn.interrupted) {
           this.finishTurn({ reason: 'interrupted' });
@@ -283,6 +335,25 @@ export class ClaudeCodeConnector implements Connector {
   private onControlRequest(msg: any): void {
     const requestId = String(msg.request_id ?? '');
     const req = msg.request ?? {};
+    if (!this.currentTurn) {
+      // Approvals/questions from a turn the CLI started on its own cannot be
+      // shown in the room; deny them so that turn can finish instead of
+      // blocking the next request.
+      if (requestId) {
+        this.write({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: requestId,
+            response: {
+              behavior: 'deny',
+              message: 'collab: no active turn; background requests are denied.',
+            },
+          },
+        });
+      }
+      return;
+    }
     if (req.subtype !== 'can_use_tool') {
       if (requestId) {
         this.write({
@@ -324,6 +395,19 @@ export class ClaudeCodeConnector implements Connector {
     if (this.currentTurn) {
       return { reason: 'error', error: `${this.name} is already running a turn` };
     }
+    this.preTurnInterrupted = false;
+    if (this.unsolicitedActive) {
+      // Let a background turn finish before sending the owner's message;
+      // otherwise its result would resolve this turn and everything would
+      // shift one reply behind.
+      const waitGeneration = this.generation;
+      await this.waitForUnsolicited();
+      if (this.preTurnInterrupted) {
+        this.preTurnInterrupted = false;
+        return { reason: 'interrupted' };
+      }
+      if (this.generation !== waitGeneration) return { reason: 'interrupted' };
+    }
     let restart = false;
     if (!this.isAlive()) {
       restart = true;
@@ -354,6 +438,13 @@ export class ClaudeCodeConnector implements Connector {
 
   async interrupt(): Promise<void> {
     const turn = this.currentTurn;
+    if (!turn) {
+      // The turn is still waiting for a background turn before its prompt is
+      // sent; wake it so the engine can stop.
+      this.preTurnInterrupted = true;
+      this.finishUnsolicited();
+      return;
+    }
     if (turn) turn.interrupted = true;
     // Refuse tools/questions waiting for the owner so nothing slips through after Esc.
     for (const id of [...this.pendingApprovals.keys()]) {
@@ -458,6 +549,8 @@ export class ClaudeCodeConnector implements Connector {
     const child = this.child;
     this.child = null;
     this.generation++;
+    this.finishUnsolicited();
+    this.preTurnInterrupted = false;
     if (this.currentTurn) {
       const turn = this.currentTurn;
       this.currentTurn = null;
