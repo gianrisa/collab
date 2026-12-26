@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
@@ -18,13 +19,13 @@ function stripAnsi(text: string): string {
 
 const PROJECT_DIR = path.join(os.homedir(), 'project');
 
-function makeEngine(connectors: FakeConnector[], limit = 6): DiscussionEngine {
+function makeEngine(connectors: FakeConnector[], limit = 6, cwd = PROJECT_DIR): DiscussionEngine {
   return new DiscussionEngine({
     config: {
       turnLimit: limit,
       models: connectors.map((c) => modelConfig(c.name)),
     },
-    cwd: PROJECT_DIR,
+    cwd,
     connectors: new Map(connectors.map((c) => [c.name, c])),
     store: null,
     createConnector: () => {
@@ -610,5 +611,18 @@ test('ui: arrow keys scroll the chat and a hint appears while scrolled up', asyn
     assert.ok(frame.includes('chat line 40'));
   } finally {
     ui.unmount();
+  }
+});
+
+test('ui: /auto edits has its own status bar marker', async () => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'collab-ui-'));
+  try {
+    const engine = makeEngine([new FakeConnector('alpha', [])], 6, cwd);
+    await engine.submit('/auto edits');
+    const out = render(engine);
+    assert.match(out, /AUTO-APPROVE EDITS/);
+    assert.ok(!/AUTO-APPROVE ON/.test(out));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
   }
 });

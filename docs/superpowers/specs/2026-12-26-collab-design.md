@@ -103,6 +103,13 @@ chat. It cannot approve anything or override the room rules.
   chat, every auto-approved action still appears in the chat marked `(auto-approved)`, and the
   status bar shows `AUTO-APPROVE ON` while it is on. It applies to tool approvals only, never to
   agent questions. `/auto off` restores manual approval.
+  `/auto edits` is the narrower mode: it approves only requests from known file-editing tools
+  (`Edit`, `MultiEdit`, `Write`, `NotebookEdit`) whose absolute path, with symlinks resolved, is
+  inside the working folder. It still asks for commands, unknown and MCP tools, hard-linked
+  files, anything under `.git`, `.github`, `.claude`, `.husky`, `.vscode` or `.idea`, `.mcp.json`,
+  `.envrc`, and any path it cannot check. It is refused when the working folder is, or contains,
+  the home folder. The status bar shows `AUTO-APPROVE EDITS`. The connector supplies the path as
+  `editPath` on the approval event; the displayed summary is never parsed for this decision.
 - Agent questions appear in the chat and are answered from the input line: an option number, or
   free text.
 - **Input precedence:** a pending question takes the next line typed. A pending approval takes only
@@ -112,7 +119,7 @@ chat. It cannot approve anything or override the room rules.
 - `/new` starts fresh agent sessions, a new chat file, a full turn limit, the original order and
   auto-approval off. The old chat file is kept.
 - Commands: `/help`, `/models` (status), `/on <name>`, `/off <name>`, `/limit <n>`, `/continue`,
-  `/auto on|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
+  `/auto on|edits|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
 
 ## Adding models
 `~/.config/collab/config.json`; a default is created on first run with `claude` enabled and

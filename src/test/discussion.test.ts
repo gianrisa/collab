@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { DiscussionEngine } from '../discussion.js';
 import type { AssistantEntry, ErrorEntry, InfoEntry, RoomState } from '../types.js';
 import {
@@ -955,10 +958,10 @@ test('/auto on approves tool requests automatically and /auto off returns to man
   };
   const a = new FakeConnector('a', [turn, turn]);
   const engine = makeEngine([a]);
-  assert.equal(engine.getState().autoApprove, false);
+  assert.equal(engine.getState().autoMode, 'off');
 
   await engine.submit('/auto on');
-  assert.equal(engine.getState().autoApprove, true);
+  assert.equal(engine.getState().autoMode, 'on');
   assert.ok(infos(engine.getState()).some((e) => e.text.includes('Auto-approval is ON')));
 
   await engine.submit('run it');
@@ -971,7 +974,7 @@ test('/auto on approves tool requests automatically and /auto off returns to man
   assert.ok(assistants(state).some((e) => e.text.includes('ran')));
 
   await engine.submit('/auto off');
-  assert.equal(engine.getState().autoApprove, false);
+  assert.equal(engine.getState().autoMode, 'off');
   const run2 = engine.submit('run again');
   await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
   assert.equal(a.approvals.length, 1);
@@ -1018,13 +1021,13 @@ test('/auto reports status and /new turns auto-approval off', async () => {
   await engine.submit('/auto on');
   assert.ok(infos(engine.getState()).some((e) => e.text === 'Auto-approval is already on.'));
   await engine.submit('nope');
-  assert.equal(engine.getState().autoApprove, true);
+  assert.equal(engine.getState().autoMode, 'on');
 
   await engine.submit('/new');
   const state = engine.getState();
-  assert.equal(state.autoApprove, false);
+  assert.equal(state.autoMode, 'off');
   assert.ok(
-    infos(state).some((e) => e.text === 'Auto-approval is off; use /auto on to enable it.'),
+    infos(state).some((e) => e.text === 'Auto-approval is off; use /auto edits or /auto on to enable it.'),
   );
 });
 
@@ -1040,12 +1043,12 @@ test('/auto on typed while an approval is pending approves the waiting request',
   const engine = makeEngine([a]);
   const run = engine.submit('go');
   await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
-  assert.equal(engine.getState().autoApprove, false);
+  assert.equal(engine.getState().autoMode, 'off');
 
   await engine.submit('/auto on');
   await run;
   const state = engine.getState();
-  assert.equal(state.autoApprove, true);
+  assert.equal(state.autoMode, 'on');
   assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: true }]);
   const entry = state.entries.find((e) => e.kind === 'approval') as any;
   assert.equal(entry.decision, 'approved');
@@ -1082,4 +1085,58 @@ test('commands still run while an approval is pending, and the approval stays wa
   assert.equal(entry.decision, 'approved');
   assert.ok(!entry.auto);
   assert.ok(!state.entries.some((e) => e.kind === 'user' && e.text === '/limit 9'));
+});
+
+test('/auto edits approves project edits, asks for the rest, and resumes after a manual answer', async () => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'collab-edits-'));
+  try {
+    const turn: TurnHandler = ({ connector, emit, resolve }) => {
+      let answered = 0;
+      connector.onApproval = () => {
+        answered += 1;
+        if (answered < 4) return;
+        emit({ type: 'text_delta', text: 'done\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+      emit({ type: 'approval', approvalId: 'in1', summary: 'edit a', editPath: path.join(cwd, 'a') });
+      emit({ type: 'approval', approvalId: 'cmd', summary: `edit ${path.join(cwd, 'a')}` });
+      emit({ type: 'approval', approvalId: 'in2', summary: 'edit b', editPath: path.join(cwd, 'b') });
+      emit({ type: 'approval', approvalId: 'out', summary: 'edit c', editPath: '/etc/passwd' });
+    };
+    const a = new FakeConnector('a', [turn]);
+    const engine = makeEngine([a], { cwd });
+    await engine.submit('/auto edits');
+    assert.equal(engine.getState().autoMode, 'edits');
+    const prompted = new Set<string>();
+    engine.subscribe((s) => {
+      if (s.pendingApproval) prompted.add(s.pendingApproval.id);
+    });
+    const run = engine.submit('go');
+    await waitFor(() => engine.getState().pendingApproval?.id === 'cmd');
+    assert.deepEqual(a.approvals, [{ id: 'in1', allowed: true }]);
+    await engine.submit('n');
+    await waitFor(() => engine.getState().pendingApproval?.id === 'out');
+    await engine.submit('n');
+    await run;
+    assert.deepEqual(a.approvals, [
+      { id: 'in1', allowed: true },
+      { id: 'cmd', allowed: false },
+      { id: 'in2', allowed: true },
+      { id: 'out', allowed: false },
+    ]);
+    assert.deepEqual([...prompted], ['cmd', 'out'], 'auto-approved edits never show a prompt');
+    const autos = engine.getState().entries.filter((e) => e.kind === 'approval' && e.auto);
+    assert.equal(autos.length, 2);
+    await engine.submit('/new');
+    assert.equal(engine.getState().autoMode, 'off');
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('/auto edits is refused in the home folder', async () => {
+  const engine = makeEngine([new FakeConnector('a', [])], { cwd: os.homedir() });
+  await engine.submit('/auto edits');
+  assert.equal(engine.getState().autoMode, 'off');
+  assert.ok(infos(engine.getState()).some((e) => e.text.includes('not available here')));
 });

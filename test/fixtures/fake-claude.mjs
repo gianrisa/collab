@@ -209,6 +209,23 @@ function handleUser(msg) {
     return;
   }
 
+  if (scenario === 'edit-approval') {
+    emitInit();
+    emit({
+      type: 'control_request',
+      request_id: 'req-edit',
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: 'Edit',
+        display_name: 'Edit',
+        input: { file_path: '/project/a.ts', old_string: 'a', new_string: 'b' },
+        tool_use_id: 'call_edit',
+      },
+    });
+    pending.set('req-edit', () => finishSuccess('edited\n[AGREE]'));
+    return;
+  }
+
   if (scenario === 'question') {
     emitInit();
     const questions = [

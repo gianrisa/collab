@@ -613,7 +613,9 @@ export function App({ engine }: AppProps): React.ReactElement {
       footerStatus.push({ text: `  · ${m.name} (no approvals)`, color: 'yellow' });
     }
   }
-  if (state.autoApprove) {
+  if (state.autoMode === 'edits') {
+    footerStatus.push({ text: '  · AUTO-APPROVE EDITS', color: 'yellow', bold: true });
+  } else if (state.autoMode === 'on') {
     footerStatus.push({ text: '  · AUTO-APPROVE ON', color: 'red', bold: true });
   }
   if (hasCollapsible(state.entries)) {
