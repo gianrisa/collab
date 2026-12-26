@@ -1027,3 +1027,59 @@ test('/auto reports status and /new turns auto-approval off', async () => {
     infos(state).some((e) => e.text === 'Auto-approval is off; use /auto on to enable it.'),
   );
 });
+
+test('/auto on typed while an approval is pending approves the waiting request', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    connector.onApproval = (_id, allowed) => {
+      emit({ type: 'text_delta', text: allowed ? '\nran\n[AGREE]' : '\ndenied\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+    emit({ type: 'approval', approvalId: 'ap1', summary: 'run: echo hi' });
+  };
+  const a = new FakeConnector('a', [turn]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  assert.equal(engine.getState().autoApprove, false);
+
+  await engine.submit('/auto on');
+  await run;
+  const state = engine.getState();
+  assert.equal(state.autoApprove, true);
+  assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: true }]);
+  const entry = state.entries.find((e) => e.kind === 'approval') as any;
+  assert.equal(entry.decision, 'approved');
+  assert.equal(entry.auto, true);
+  assert.equal(state.queued.length, 0);
+  assert.ok(!state.entries.some((e) => e.kind === 'user' && e.text === '/auto on'));
+});
+
+test('commands still run while an approval is pending, and the approval stays waiting', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    connector.onApproval = (_id, allowed) => {
+      emit({ type: 'text_delta', text: allowed ? '\nran\n[AGREE]' : '\ndenied\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+    emit({ type: 'approval', approvalId: 'ap1', summary: 'run: echo hi' });
+  };
+  const a = new FakeConnector('a', [turn]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+
+  await engine.submit('/limit 9');
+  let state = engine.getState();
+  assert.equal(state.limit, 9);
+  assert.equal(state.pendingApproval?.id, 'ap1');
+  assert.equal(state.queued.length, 0);
+  assert.equal(a.approvals.length, 0);
+
+  await engine.submit('y');
+  await run;
+  state = engine.getState();
+  assert.deepEqual(a.approvals, [{ id: 'ap1', allowed: true }]);
+  const entry = state.entries.find((e) => e.kind === 'approval') as any;
+  assert.equal(entry.decision, 'approved');
+  assert.ok(!entry.auto);
+  assert.ok(!state.entries.some((e) => e.kind === 'user' && e.text === '/limit 9'));
+});

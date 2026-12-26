@@ -353,6 +353,10 @@ export class DiscussionEngine {
         await this.answerApproval(line.toLowerCase() === 'y');
         return;
       }
+      if (line.startsWith('/')) {
+        await this.executeCommand(line);
+        return;
+      }
       this.queued.push(line);
       this.emitChange();
       return;

@@ -98,7 +98,8 @@ chat. It cannot approve anything or override the room rules.
 - Agent questions appear in the chat and are answered from the input line: an option number, or
   free text.
 - **Input precedence:** a pending question takes the next line typed. A pending approval takes only
-  `y` or `n`; other text is queued. Requests are handled one at a time. Esc first rejects or cancels
+  `y` or `n`; other text is queued, while `/` commands still run (so `/auto on` can approve the
+  waiting request). Requests are handled one at a time. Esc first rejects or cancels
   the pending request; Esc again interrupts the discussion.
 - `/new` starts fresh agent sessions, a new chat file, a full turn limit, the original order and
   auto-approval off. The old chat file is kept.
