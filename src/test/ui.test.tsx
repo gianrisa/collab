@@ -225,6 +225,7 @@ test('ui: limit reached footer and queued message indicator', async () => {
         resolve({ reason: 'completed' });
       };
     },
+    reply('done\n[CONTINUE]'),
   ]);
   const b = new FakeConnector('beta', [reply('still talking\n[CONTINUE]')]);
   const engine = makeEngine([a, b], 2);
@@ -237,7 +238,8 @@ test('ui: limit reached footer and queued message indicator', async () => {
   await run;
   out = render(engine);
   assert.match(out, /limit reached — \/continue for more/);
-  assert.match(out, /Turn limit reached \(2\)/);
+  assert.match(out, /Turn limit raised to 3/);
+  assert.match(out, /Turn limit reached \(3\)/);
 });
 
 test('ui: shows unavailable model in footer and /models detail', async () => {

@@ -31,7 +31,7 @@ import type {
   TurnRequest,
   UserEntry,
 } from './types.js';
-import { errorMessage, formatDuration, formatHistoryItem, parseAgreementTag } from './util.js';
+import { errorMessage, formatDuration, formatHistoryItem, oneLine, parseAgreementTag } from './util.js';
 
 interface InternalModel {
   config: ModelConfig;
@@ -58,6 +58,8 @@ interface DiscussionState {
   lastSpokeSeq: Map<string, number>;
   lastContinueSeq: number;
   nextSpeakerOverride: string | null;
+  /** True when the owner's joined message named the next speaker (allowed even if it spoke last). */
+  nextSpeakerFromOwner: boolean;
   lastSpeaker: string | null;
   singleShotDoneFor: string | null;
   pausedAtLimit: boolean;
@@ -90,13 +92,14 @@ const HELP_TEXT = [
   '  /off <name>      disable a model',
   '  /limit <n>       set the turn limit',
   '  /continue        grant another turn limit after "limit reached"',
+  '  /status          show who is working, turn, elapsed time, last action and waiting requests',
   '  /auto edits      approve file edits inside this project; still ask for the rest',
   '  /auto on|off     approve every tool request automatically (off by default)',
   '  /new             start a fresh room and fresh agent sessions',
   '  /quit            quit (stops started agents)',
   '',
   'Input:',
-  '  Enter            send; during a discussion it queues the message for after the current turn',
+  '  Enter            send; during a discussion it joins the discussion at the next turn',
   '  @name ...        only the named models reply, once each, in order',
   '  @all ...         same as unaddressed',
   '  y + Enter / n + Enter  approve or deny a pending tool request',
@@ -401,6 +404,9 @@ export class DiscussionEngine {
       case '/continue':
         await this.commandContinue();
         return;
+      case '/status':
+        this.addInfo(this.statusReport());
+        return;
       case '/auto':
         await this.commandAuto(arg);
         return;
@@ -658,6 +664,7 @@ export class DiscussionEngine {
         lastSpokeSeq: new Map(),
         lastContinueSeq: 0,
         nextSpeakerOverride: null,
+        nextSpeakerFromOwner: false,
         lastSpeaker: null,
         singleShotDoneFor: null,
         pausedAtLimit: false,
@@ -691,6 +698,7 @@ export class DiscussionEngine {
       lastSpokeSeq: new Map(),
       lastContinueSeq: 0,
       nextSpeakerOverride: null,
+      nextSpeakerFromOwner: false,
       lastSpeaker: null,
       singleShotDoneFor: null,
       pausedAtLimit: false,
@@ -698,6 +706,171 @@ export class DiscussionEngine {
     };
     this.emitChange();
     return true;
+  }
+
+  /** Deliver messages typed while a discussion is running into that discussion between turns. */
+  private joinDiscussion(d: DiscussionState): void {
+    const messages = this.queued.splice(0);
+    if (messages.length === 0) return;
+    // Earlier agreement no longer counts: every participant must speak again.
+    d.stances.clear();
+    d.lastContinueSeq = Math.max(d.lastContinueSeq, d.turns);
+    d.singleShotDoneFor = null;
+    d.pausedAtLimit = false;
+    for (const text of messages) {
+      this.addEntry<UserEntry>({ kind: 'user', text });
+      this.applyJoinedMessage(d, text);
+    }
+    this.raiseLimitForJoinedMessage(d);
+    this.lastLimit = d.turnLimit;
+    this.emitChange();
+  }
+
+  private applyJoinedMessage(d: DiscussionState, text: string): void {
+    const mentions = this.extractOwnerMentions(text);
+    if (d.mode === 'mention') {
+      if (mentions.unaddressed) {
+        this.convertToDiscussion(d);
+        return;
+      }
+      for (const name of mentions.names) {
+        const model = this.findModel(name);
+        if (!model) continue;
+        if (!model.enabled || !model.available) {
+          this.addError(
+            `${name} is ${!model.enabled ? 'off' : 'unavailable'}; skipping.`,
+            name,
+          );
+          continue;
+        }
+        // A model still waiting in the plan will see this message on its turn.
+        // A model that already spoke is added to the end to reply again,
+        // unless it is already queued there by an earlier joined message.
+        if (!d.participants.includes(name, d.planIndex)) d.participants.push(name);
+      }
+      return;
+    }
+    if (mentions.unaddressed) return;
+    for (const name of mentions.names) {
+      const model = this.findModel(name);
+      if (!model) continue;
+      if (!model.enabled || !model.available) {
+        this.addError(
+          `${name} is ${!model.enabled ? 'off' : 'unavailable'}; skipping.`,
+          name,
+        );
+        continue;
+      }
+      if (!d.participants.includes(name)) d.participants.push(name);
+      d.nextSpeakerOverride = name;
+      d.nextSpeakerFromOwner = true;
+      break;
+    }
+  }
+
+  private convertToDiscussion(d: DiscussionState): void {
+    const names = this.models.filter((m) => m.enabled && m.available).map((m) => m.name);
+    const lastIdx = d.lastSpeaker ? names.indexOf(d.lastSpeaker) : -1;
+    const rotated =
+      lastIdx >= 0 ? [...names.slice(lastIdx + 1), ...names.slice(0, lastIdx + 1)] : names;
+    d.mode = 'discussion';
+    d.participants = rotated;
+    d.pointer = -1;
+    d.planIndex = 0;
+    d.stances.clear();
+    d.lastContinueSeq = d.turns;
+    d.nextSpeakerOverride = null;
+    d.nextSpeakerFromOwner = false;
+    d.lastSpeaker = null;
+    d.singleShotDoneFor = null;
+    d.pausedAtLimit = false;
+    // A normal discussion gets a normal allowance from this point on.
+    const freshLimit = d.turns + this.baseLimit;
+    if (d.turnLimit < freshLimit) {
+      d.turnLimit = freshLimit;
+      this.addInfo(`Turn limit raised to ${d.turnLimit} for the normal discussion.`);
+    }
+  }
+
+  private raiseLimitForJoinedMessage(d: DiscussionState): void {
+    const needed =
+      d.mode === 'mention'
+        ? Math.max(0, d.participants.length - d.planIndex)
+        : d.participants.filter((name) => {
+            const m = this.findModel(name);
+            return !!m && m.enabled && m.available;
+          }).length;
+    if (needed > 0 && d.turnLimit - d.turns < needed) {
+      d.turnLimit = d.turns + needed;
+      this.addInfo(`Turn limit raised to ${d.turnLimit} so every model can reply to the new message.`);
+    }
+  }
+
+  private statusReport(): string {
+    const lines = ['Status:'];
+    const d = this.currentDiscussion;
+    const turns = d?.turns ?? this.lastTurn;
+    const limit = d?.turnLimit ?? this.lastLimit;
+    if (this.currentSpeaker) {
+      const elapsed =
+        this.turnStartedAt !== null
+          ? formatDuration(Math.max(0, this.clock() - this.turnStartedAt))
+          : '0s';
+      lines.push(`  speaker: ${this.currentSpeaker.name} (turn ${turns} of ${limit}, ${elapsed})`);
+    } else if (d?.pausedAtLimit) {
+      lines.push(`  speaker: none (paused at turn limit, turn ${turns} of ${limit})`);
+    } else if (this.activeLoopPromise) {
+      lines.push(`  speaker: none (between turns, turn ${turns} of ${limit})`);
+    } else {
+      lines.push('  speaker: none');
+    }
+    if (d) {
+      const mode = d.mode === 'mention' ? '@name exchange' : 'discussion';
+      const paused = d.pausedAtLimit ? ', paused at limit' : '';
+      lines.push(`  discussion: ${mode}${paused}, turn limit ${d.turnLimit}`);
+    } else {
+      lines.push('  discussion: none');
+    }
+    lines.push(`  last action: ${this.lastActionReport()}`);
+    const waiting: string[] = [];
+    const approval = this.approvalQueue[0];
+    if (approval) {
+      const count = this.approvalQueue.length;
+      waiting.push(
+        `${count} approval${count === 1 ? '' : 's'} (${approval.model}: ${oneLine(approval.summary, 60)})`,
+      );
+    }
+    const question = this.questionQueue[0];
+    if (question) {
+      const count = this.questionQueue.length;
+      waiting.push(`${count} question${count === 1 ? '' : 's'} (${question.model})`);
+    }
+    if (this.queued.length > 0) {
+      const count = this.queued.length;
+      waiting.push(`${count} queued message${count === 1 ? '' : 's'}`);
+    }
+    lines.push(`  waiting: ${waiting.length > 0 ? waiting.join('; ') : 'nothing'}`);
+    lines.push('  helper: none');
+    return lines.join('\n');
+  }
+
+  private lastActionReport(): string {
+    if (this.streaming && this.streaming.text.trim()) {
+      return `${this.streaming.model}: replying: ${oneLine(this.streaming.text, 80)}`;
+    }
+    for (let i = this.entries.length - 1; i >= 0; i--) {
+      const e = this.entries[i];
+      if (e.kind === 'tool') return `${e.model}: tool ${oneLine(e.summary, 80)}`;
+      if (e.kind === 'approval') return `${e.model}: approval ${oneLine(e.summary, 80)}`;
+      if (e.kind === 'assistant') {
+        return `${e.model}: replied${e.text ? ' ' + oneLine(e.text, 80) : ''}`;
+      }
+      if (e.kind === 'question') return `${e.model}: asked ${oneLine(e.question.question, 80)}`;
+      if (e.kind === 'error') {
+        return `${e.model ? `${e.model}: ` : ''}error ${oneLine(e.text, 80)}`;
+      }
+    }
+    return 'none';
   }
 
   private extractOwnerMentions(text: string): { unaddressed: boolean; names: string[] } {
@@ -746,12 +919,7 @@ export class DiscussionEngine {
           continue;
         }
       } else if (this.queued.length > 0) {
-        const next = this.queued.shift()!;
-        this.currentDiscussion = null;
-        if (!this.startDiscussionState(next)) {
-          if (this.queued.length === 0) break;
-          continue;
-        }
+        this.joinDiscussion(this.currentDiscussion);
       }
       const d = this.currentDiscussion!;
       if (this.interruptRequested) {
@@ -827,14 +995,16 @@ export class DiscussionEngine {
     d.singleShotDoneFor = null;
     if (d.nextSpeakerOverride) {
       const override = d.nextSpeakerOverride;
+      const fromOwner = d.nextSpeakerFromOwner;
       d.nextSpeakerOverride = null;
+      d.nextSpeakerFromOwner = false;
       const model = this.findModel(override);
       if (
         model &&
         model.enabled &&
         model.available &&
         d.participants.includes(override) &&
-        override !== d.lastSpeaker
+        (fromOwner || override !== d.lastSpeaker)
       ) {
         d.pointer = d.participants.indexOf(override);
         return { type: 'speaker', model };
@@ -1123,6 +1293,7 @@ export class DiscussionEngine {
       const model = this.findModel(name);
       if (!model || !model.enabled || !model.available) continue;
       d.nextSpeakerOverride = name;
+      d.nextSpeakerFromOwner = false;
       return;
     }
   }

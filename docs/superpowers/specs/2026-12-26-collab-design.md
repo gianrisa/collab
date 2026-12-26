@@ -49,8 +49,12 @@ single-executable packaging, automatic edits to `COLLAB.md`.
   to approval. The introduction tells them to agree first on who does the work; that one edits and
   the others review. This is an instruction to the models, not something collab enforces.
 - **At the limit:** show "limit reached"; `/continue` grants another 6 turns.
-- **Typing during a discussion:** Enter queues the message; it is delivered after the current turn
-  and starts a fresh discussion with a fresh limit.
+- **Typing during a discussion:** Enter queues the message, and it joins the running discussion
+  between turns in the owner's exact words. The turn count is kept, earlier agreement no longer
+  counts, and the limit is raised just enough if every model cannot otherwise reply. `@name` makes
+  that model speak next even if it spoke last. In an `@name`-only exchange, newly named models are
+  added to the end and `@all` starts a normal discussion. `/status` shows the speaker, turn,
+  elapsed time, last action and waiting requests without using a model.
 - **Esc:** interrupts the speaker and stops the discussion. Partial text stays, marked interrupted.
 - **Unavailable model:** skipped with a visible error, not counted for agreement; the rest go on.
   With one model left, it replies once.
@@ -123,8 +127,9 @@ chat. It cannot approve anything or override the room rules.
   the pending request; Esc again interrupts the discussion.
 - `/new` starts fresh agent sessions, a new chat file, a full turn limit, the original order and
   auto-approval off. The old chat file is kept.
-- Commands: `/help`, `/models` (status), `/on <name>`, `/off <name>`, `/limit <n>`, `/continue`,
-  `/auto on|edits|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
+- Commands: `/help`, `/models` (status), `/status` (live work status), `/on <name>`, `/off <name>`,
+  `/limit <n>`, `/continue`, `/auto on|edits|off`, `/new`, `/quit`. Ctrl+C twice quits and stops
+  the agents collab started.
 
 ## Adding models
 `~/.config/collab/config.json`; a default is created on first run with `claude` enabled and

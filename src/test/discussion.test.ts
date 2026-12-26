@@ -22,6 +22,7 @@ function makeEngine(
     enabled?: Record<string, boolean>;
     onQuit?: () => void;
     cwd?: string;
+    clock?: () => number;
   } = {},
 ): DiscussionEngine {
   const config = {
@@ -37,6 +38,7 @@ function makeEngine(
     connectors: map,
     store: null,
     onQuit: options.onQuit,
+    clock: options.clock,
     createConnector: () => {
       throw new Error('unexpected real connector');
     },
@@ -263,7 +265,7 @@ test('unaddressed message with one available model gets exactly one reply', asyn
   assert.equal(engine.getState().busy, false);
 });
 
-test('typing during a discussion queues the message for after the current turn, with a fresh limit', async () => {
+test('typing during a discussion joins it at the next turn, keeps the turn count and forces new replies', async () => {
   let releaseFirst!: () => void;
   const firstTurn: TurnHandler = ({ emit, resolve }) => {
     emit({ type: 'text_delta', text: 'working' });
@@ -290,14 +292,14 @@ test('typing during a discussion queues the message for after the current turn, 
   state = engine.getState();
   assert.equal(state.queued.length, 0);
   assert.equal(state.busy, false);
-  assert.equal(state.turn, 2);
+  // The discussion continued: turn 1 was a, the joined message forced both models to reply again.
+  assert.equal(state.turn, 3);
   assert.equal(state.limit, 6);
   assert.equal(a.calls.length, 2);
   assert.equal(b.calls.length, 1);
   const userTexts = state.entries.filter((e) => e.kind === 'user').map((e) => (e as any).text);
   assert.deepEqual(userTexts, ['first', 'queued message']);
   assert.ok(assistants(state).some((e) => e.text === 'working first reply'));
-  // Fresh discussion rotated to b first, then a.
   assert.deepEqual(
     assistants(state).map((e) => e.model),
     ['a', 'b', 'a'],
@@ -305,6 +307,321 @@ test('typing during a discussion queues the message for after the current turn, 
   assert.match(b.calls[0].prompt, /\[owner\]: first/);
   assert.match(b.calls[0].prompt, /\[a\]: working first reply/);
   assert.match(b.calls[0].prompt, /\[owner\]: queued message/);
+});
+
+test('a joined message clears earlier agreement and forces every model to reply again', async () => {
+  let releaseB!: () => void;
+  const a = new FakeConnector('a', [reply('a agrees\n[AGREE]'), reply('a again\n[AGREE]')]);
+  const b = new FakeConnector('b', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'b thinking' });
+      releaseB = () => {
+        emit({ type: 'text_delta', text: '\nb agrees\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('b again\n[AGREE]'),
+  ]);
+  const engine = makeEngine([a, b]);
+  const run = engine.submit('start');
+  await waitFor(() => !!releaseB, 'b turn did not start');
+  await engine.submit('one more thing');
+  releaseB();
+  await run;
+  const state = engine.getState();
+  assert.equal(state.turn, 4);
+  assert.equal(a.calls.length, 2);
+  assert.equal(b.calls.length, 2);
+  assert.deepEqual(
+    assistants(state).map((e) => [e.model, e.text]),
+    [
+      ['a', 'a agrees'],
+      ['b', 'b thinking\nb agrees'],
+      ['a', 'a again'],
+      ['b', 'b again'],
+    ],
+  );
+  assert.match(a.calls[1].prompt, /\[owner\]: one more thing/);
+  assert.match(b.calls[1].prompt, /\[owner\]: one more thing/);
+  assert.ok(infos(state).some((e) => e.text === 'All models agree.'));
+});
+
+test('an owner @name joined during a turn makes that model speak next even if it spoke last', async () => {
+  let release!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'a first' });
+      release = () => {
+        emit({ type: 'text_delta', text: '\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('a again\n[AGREE]'),
+  ]);
+  const b = new FakeConnector('b', [reply('b reply\n[AGREE]')]);
+  const engine = makeEngine([a, b]);
+  const run = engine.submit('start');
+  await waitFor(() => !!release, 'a turn did not start');
+  await engine.submit('@a also check this');
+  release();
+  await run;
+  const state = engine.getState();
+  assert.equal(state.turn, 3);
+  assert.equal(a.calls.length, 2);
+  assert.equal(b.calls.length, 1);
+  assert.deepEqual(
+    assistants(state).map((e) => e.model),
+    ['a', 'a', 'b'],
+  );
+  assert.match(a.calls[1].prompt, /\[owner\]: @a also check this/);
+});
+
+test('a joined message raises the turn limit just enough for every model to reply', async () => {
+  let release!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'a first' });
+      release = () => {
+        emit({ type: 'text_delta', text: '\n[CONTINUE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('a second\n[CONTINUE]'),
+  ]);
+  const b = new FakeConnector('b', [reply('b first\n[CONTINUE]')]);
+  const engine = makeEngine([a, b], { turnLimit: 2 });
+  const run = engine.submit('start');
+  await waitFor(() => !!release, 'a turn did not start');
+  await engine.submit('join please');
+  release();
+  await run;
+  const state = engine.getState();
+  assert.equal(state.turn, 3);
+  assert.equal(state.limit, 3);
+  assert.equal(state.limitReached, true);
+  assert.ok(infos(state).some((e) => e.text.includes('Turn limit raised to 3')));
+  assert.ok(infos(state).some((e) => e.text.includes('Turn limit reached (3)')));
+});
+
+test('a joined message gets a reply from a single-model discussion', async () => {
+  let release!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'first' });
+      release = () => {
+        emit({ type: 'text_delta', text: '\n[CONTINUE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('second\n[CONTINUE]'),
+  ]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('go');
+  await waitFor(() => !!release, 'a turn did not start');
+  await engine.submit('one more');
+  release();
+  await run;
+  const state = engine.getState();
+  assert.equal(a.calls.length, 2);
+  assert.equal(state.turn, 2);
+  assert.deepEqual(
+    assistants(state).map((e) => e.text),
+    ['first', 'second'],
+  );
+  assert.match(a.calls[1].prompt, /\[owner\]: one more/);
+});
+
+test('a joined @name in an @name-only exchange is added to the end', async () => {
+  let release!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'a done' });
+      release = () => {
+        emit({ type: 'text_delta', text: '\n[CONTINUE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+  ]);
+  const b = new FakeConnector('b', [reply('b here\n[CONTINUE]')]);
+  const engine = makeEngine([a, b]);
+  const run = engine.submit('@a first');
+  await waitFor(() => !!release, 'a turn did not start');
+  await engine.submit('@b also you');
+  release();
+  await run;
+  const state = engine.getState();
+  assert.equal(state.turn, 2);
+  assert.equal(a.calls.length, 1);
+  assert.equal(b.calls.length, 1);
+  assert.deepEqual(
+    assistants(state).map((e) => e.model),
+    ['a', 'b'],
+  );
+  assert.match(b.calls[0].prompt, /\[owner\]: @b also you/);
+});
+
+test('a joined @all in an @name-only exchange starts a normal discussion', async () => {
+  let release!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'a first' });
+      release = () => {
+        emit({ type: 'text_delta', text: '\n[CONTINUE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('a second\n[AGREE]'),
+  ]);
+  const b = new FakeConnector('b', [reply('b normal\n[AGREE]')]);
+  const engine = makeEngine([a, b]);
+  const run = engine.submit('@a @b mention exchange');
+  await waitFor(() => !!release, 'a turn did not start');
+  await engine.submit('@all discuss normally');
+  release();
+  await run;
+  const state = engine.getState();
+  assert.equal(state.turn, 3);
+  assert.equal(state.limit, 7);
+  assert.deepEqual(
+    assistants(state).map((e) => e.model),
+    ['a', 'b', 'a'],
+  );
+  assert.ok(infos(state).some((e) => e.text === 'All models agree.'));
+  assert.match(b.calls[0].prompt, /\[owner\]: @all discuss normally/);
+});
+
+test('a joined @all in an @name-only exchange gets a full base limit for the normal discussion', async () => {
+  let release!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'a first' });
+      release = () => {
+        emit({ type: 'text_delta', text: '\n[CONTINUE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('a second\n[CONTINUE]'),
+    reply('a third\n[AGREE]'),
+  ]);
+  const b = new FakeConnector('b', [
+    reply('b first\n[CONTINUE]'),
+    reply('b second\n[AGREE]'),
+  ]);
+  const engine = makeEngine([a, b], { turnLimit: 4 });
+  const run = engine.submit('@a @b mention exchange');
+  await waitFor(() => !!release, 'a turn did not start');
+  await engine.submit('@all discuss normally');
+  release();
+  await run;
+  const state = engine.getState();
+  assert.equal(state.turn, 5);
+  assert.equal(state.limit, 5);
+  assert.equal(state.limitReached, false);
+  assert.deepEqual(
+    assistants(state).map((e) => [e.model, e.text]),
+    [
+      ['a', 'a first'],
+      ['b', 'b first'],
+      ['a', 'a second'],
+      ['b', 'b second'],
+      ['a', 'a third'],
+    ],
+  );
+  assert.ok(infos(state).some((e) => e.text.includes('Turn limit raised to 5')));
+  assert.ok(infos(state).some((e) => e.text === 'All models agree.'));
+});
+
+test('two joined @name messages for the same model in an @name-only exchange add it only once', async () => {
+  let release!: () => void;
+  const a = new FakeConnector('a', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'a first' });
+      release = () => {
+        emit({ type: 'text_delta', text: '\n[CONTINUE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+    reply('a joined once\n[CONTINUE]'),
+  ]);
+  const b = new FakeConnector('b', [reply('b unused')]);
+  const engine = makeEngine([a, b]);
+  const run = engine.submit('@a first');
+  await waitFor(() => !!release, 'a turn did not start');
+  await engine.submit('@a one more');
+  await engine.submit('@a and another');
+  release();
+  await run;
+  const state = engine.getState();
+  assert.equal(state.turn, 2);
+  assert.equal(a.calls.length, 2);
+  assert.equal(b.calls.length, 0);
+  assert.deepEqual(
+    assistants(state).map((e) => e.model),
+    ['a', 'a'],
+  );
+  assert.match(a.calls[1].prompt, /\[owner\]: @a one more/);
+  assert.match(a.calls[1].prompt, /\[owner\]: @a and another/);
+  assert.ok(!a.calls[1].prompt.includes('(no new messages)'));
+});
+
+test('/status reports the idle state without using a model', async () => {
+  const a = new FakeConnector('a', [reply('unused')]);
+  const engine = makeEngine([a]);
+  await engine.submit('/status');
+  const text = infos(engine.getState())
+    .map((e) => e.text)
+    .join('\n');
+  assert.match(text, /Status:/);
+  assert.match(text, /speaker: none/);
+  assert.match(text, /discussion: none/);
+  assert.match(text, /last action: none/);
+  assert.match(text, /waiting: nothing/);
+  assert.match(text, /helper: none/);
+  assert.equal(a.calls.length, 0);
+});
+
+test('/status shows current speaker, elapsed time, last action and waiting requests', async () => {
+  let now = 1000;
+  let release!: () => void;
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'text_delta', text: 'working' });
+    emit({ type: 'tool', summary: 'run: npm test' });
+    emit({ type: 'approval', approvalId: 'ap1', summary: 'run: npm test' });
+    connector.onApproval = (_id, allowed) => {
+      release = () => {
+        emit({ type: 'text_delta', text: allowed ? 'ok\n[AGREE]' : 'no\n[AGREE]' });
+        resolve({ reason: 'completed' });
+      };
+    };
+  };
+  const a = new FakeConnector('a', [turn, reply('handled\n[AGREE]')]);
+  const engine = makeEngine([a], { clock: () => now });
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  now = 4000;
+  await engine.submit('/status');
+  let text = infos(engine.getState())
+    .map((e) => e.text)
+    .join('\n');
+  assert.match(text, /speaker: a \(turn 1 of 6, 3s\)/);
+  assert.match(text, /last action: a: approval run: npm test/);
+  assert.match(text, /waiting: 1 approval \(a: run: npm test\)/);
+
+  await engine.submit('hello');
+  await engine.submit('/status');
+  text = infos(engine.getState())
+    .map((e) => e.text)
+    .join('\n');
+  assert.match(text, /waiting: 1 approval \(a: run: npm test\); 1 queued message/);
+
+  await engine.submit('y');
+  await waitFor(() => !!release, 'approval was not answered');
+  release();
+  await run;
+  const state = engine.getState();
+  assert.equal(state.busy, false);
+  assert.equal(state.turn, 2);
+  assert.match(a.calls[1].prompt, /\[owner\]: hello/);
 });
 
 test('Esc interrupts the speaker, keeps partial text marked interrupted, and stops the discussion', async () => {

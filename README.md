@@ -60,7 +60,10 @@ npm test            # build, then run the test suite against scripted fake model
   default); the chat shows a warning and marks each action `(auto-approved)`, the status bar
   shows `AUTO-APPROVE ON`, and `/auto off` restores manual approval. Auto-approval never
   answers agent questions, and `/new` turns it off. `dsh` never asks. Text you type while a
-  discussion is running is queued and delivered after the current turn.
+  discussion is running joins it between turns: the turn count is kept, earlier agreement no
+  longer counts, and the limit is raised if needed so every model can reply. `@name` makes that
+  model speak next even if it spoke last. `/status` shows who is working, the turn, elapsed time,
+  last action and waiting requests without using a model.
 - **Keys.** `↑`/`↓` scroll the chat three lines; `PgUp`/`PgDn` scroll a page. When the view is
   scrolled up, the footer shows `scrolled up — PgDn for newest`. While a long approval is open,
   the same keys scroll the approval instead. `Ctrl+O` shows or hides tool call and approval
@@ -73,8 +76,9 @@ npm test            # build, then run the test suite against scripted fake model
 
 ### Commands
 
-`/help`, `/models` (status), `/on <name>`, `/off <name>`, `/limit <n>`, `/continue`,
-`/auto on|edits|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
+`/help`, `/models` (status), `/status` (live work status), `/on <name>`, `/off <name>`,
+`/limit <n>`, `/continue`, `/auto on|edits|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the
+agents collab started.
 
 ## Models
 
