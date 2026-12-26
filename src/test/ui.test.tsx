@@ -1,0 +1,235 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import React from 'react';
+import { renderToString } from 'ink';
+import { DiscussionEngine } from '../discussion.js';
+import { App } from '../ui/App.js';
+import { FakeConnector, modelConfig, reply, waitFor, type TurnHandler } from './helpers.js';
+
+const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function stripAnsi(text: string): string {
+  return text.replace(ANSI_RE, '');
+}
+
+const PROJECT_DIR = path.join(os.homedir(), 'project');
+
+function makeEngine(connectors: FakeConnector[], limit = 6): DiscussionEngine {
+  return new DiscussionEngine({
+    config: {
+      turnLimit: limit,
+      models: connectors.map((c) => modelConfig(c.name)),
+    },
+    cwd: PROJECT_DIR,
+    connectors: new Map(connectors.map((c) => [c.name, c])),
+    store: null,
+    createConnector: () => {
+      throw new Error('unexpected');
+    },
+  });
+}
+
+function render(engine: DiscussionEngine, columns = 100): string {
+  return stripAnsi(renderToString(<App engine={engine} />, { columns }));
+}
+
+test('ui: renders the frame, model footer, empty state and input line', () => {
+  const engine = makeEngine([new FakeConnector('alpha', [reply('x')])]);
+  const out = render(engine);
+  assert.match(out, /collab ─ ~\/project ─ turn 0\/6/);
+  assert.match(out, /Ask a question, or mention models with @name\./);
+  assert.match(out, /● alpha/);
+  assert.match(out, /Enter = send/);
+  assert.match(out, /> Message the room…/);
+  assert.match(out, /[┌┐└┘│├┤]/);
+  const lines = out.split('\n');
+  assert.ok(lines.some((l) => l.startsWith('┌') && l.endsWith('┐')));
+  assert.ok(lines.some((l) => l.startsWith('└') && l.endsWith('┘')));
+  for (const line of lines) {
+    assert.ok(line.length <= 100, `line wider than terminal: ${line.length}: ${line}`);
+  }
+});
+
+test('ui: shows chat entries with model colours/markers and streaming text', async () => {
+  let emitMore!: () => void;
+  const turn: TurnHandler = ({ emit, resolve }) => {
+    emit({ type: 'text_delta', text: 'looking at it' });
+    emitMore = () => {
+      emit({ type: 'text_delta', text: '\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const b = new FakeConnector('beta', [reply('I agree\n[AGREE]')]);
+  const engine = makeEngine([a, b]);
+  const run = engine.submit('why is it flaky?');
+  await waitFor(() => engine.getState().streaming?.text === 'looking at it');
+  let out = render(engine);
+  assert.match(out, /you\s+why is it flaky\?/);
+  assert.match(out, /alpha\s+looking at it▌/);
+  assert.match(out, /Esc = interrupt/);
+  assert.match(out, /● alpha\s+● beta/);
+  emitMore();
+  await run;
+  out = render(engine);
+  assert.match(out, /alpha\s+looking at it\s+· agree/);
+  assert.match(out, /beta\s+I agree\s+· agree/);
+  assert.match(out, /All models agree\./);
+  assert.match(out, /turn 2\/6/);
+});
+
+test('ui: approval bar shows the full command and accepts y/n only via the bar', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'text_delta', text: 'I need to run something' });
+    emit({ type: 'approval', approvalId: 'ap1', summary: 'run: cargo test --workspace' });
+    connector.onApproval = (_id, allowed) => {
+      emit({ type: 'text_delta', text: allowed ? '\nran it\n[AGREE]' : '\nskipped\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('run tests');
+  await waitFor(() => engine.getState().pendingApproval?.id === 'ap1');
+  let out = render(engine);
+  assert.match(out, /alpha wants to run: cargo test --workspace/);
+  assert.match(out, /\[y\]es \/ \[n\]o/);
+  assert.match(out, /type y or n, then Enter/);
+  assert.match(out, /Esc = interrupt/);
+  await engine.answerApproval(true);
+  await run;
+  out = render(engine);
+  assert.match(out, /alpha wants to run: cargo test --workspace \(approved\)/);
+  assert.match(out, /ran it/);
+  assert.ok(engine.getState().entries.some((e) => e.kind === 'approval' && e.decision === 'approved'));
+});
+
+test('ui: long approval commands wrap in full instead of being cut off', async () => {
+  const command = 'cargo test --workspace ' + '--exclude-crate-name '.repeat(12) + 'crate-final';
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({ type: 'approval', approvalId: 'ap-long', summary: `run: ${command}` });
+    connector.onApproval = () => resolve({ reason: 'completed' });
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('run long');
+  await waitFor(() => engine.getState().pendingApproval?.id === 'ap-long');
+  const raw = renderToString(<App engine={engine} />, { columns: 60 });
+  const out = stripAnsi(raw);
+  const noBox = out.replace(/[│┌┐└┘├┤─]/g, '');
+  const flat = noBox.replace(/\s+/g, ' ');
+  assert.ok(
+    flat.replace(/\s+/g, '').includes(command.replace(/\s+/g, '')),
+    'full command is visible across wrapped lines',
+  );
+  assert.match(flat, /\[y\]es \/ \[n\]o \+ Enter/);
+  await engine.interrupt();
+  await run;
+});
+
+test('ui: pending question appears in chat and in the input line prompt', async () => {
+  const turn: TurnHandler = ({ connector, emit, resolve }) => {
+    emit({
+      type: 'question',
+      questionId: 'q1',
+      questions: [
+        {
+          id: '0',
+          header: 'Pick',
+          question: 'Which option?',
+          options: [
+            { label: 'Alpha', description: 'first' },
+            { label: 'Beta', description: 'second' },
+          ],
+        },
+      ],
+    });
+    connector.onQuestion = () => {
+      emit({ type: 'text_delta', text: 'thanks\n[AGREE]' });
+      resolve({ reason: 'completed' });
+    };
+  };
+  const a = new FakeConnector('alpha', [turn]);
+  const engine = makeEngine([a]);
+  const run = engine.submit('ask me');
+  await waitFor(() => engine.getState().pendingQuestion?.model === 'alpha');
+  const out = render(engine, 100);
+  assert.match(out, /\?\s+\[Pick\] Which option\?/);
+  assert.match(out, /1\) Alpha — first/);
+  assert.match(out, /2\) Beta — second/);
+  assert.match(out, /\? answer alpha: Which option\?/);
+  await engine.answerQuestion('1');
+  await run;
+  assert.match(render(engine), /↳ Alpha/);
+});
+
+test('ui: limit reached footer and queued message indicator', async () => {
+  let release!: () => void;
+  const a = new FakeConnector('alpha', [
+    ({ emit, resolve }) => {
+      emit({ type: 'text_delta', text: 'slow' });
+      release = () => {
+        emit({ type: 'text_delta', text: '\n[CONTINUE]' });
+        resolve({ reason: 'completed' });
+      };
+    },
+  ]);
+  const b = new FakeConnector('beta', [reply('still talking\n[CONTINUE]')]);
+  const engine = makeEngine([a, b], 2);
+  const run = engine.submit('go');
+  await waitFor(() => engine.getState().streaming?.text === 'slow');
+  await engine.submit('queued question');
+  let out = render(engine);
+  assert.match(out, /1 queued/);
+  release();
+  await run;
+  out = render(engine);
+  assert.match(out, /limit reached — \/continue for more/);
+  assert.match(out, /Turn limit reached \(2\)/);
+});
+
+test('ui: shows unavailable model in footer and /models detail', async () => {
+  const a = new FakeConnector('alpha', [reply('x\n[AGREE]')], {
+    startImpl: async () => {
+      throw new Error('no binary');
+    },
+  });
+  const engine = makeEngine([a]);
+  await engine.submit('hi');
+  let out = render(engine);
+  assert.match(out, /× alpha/);
+  assert.match(out, /no binary/);
+  await engine.submit('/models');
+  out = render(engine);
+  assert.match(out, /alpha \(openai\) \[unavailable; on, unavailable\]/);
+});
+
+test('ui: dsh shows a warning when enabled and a persistent no-approvals status marker', async () => {
+  const dsh = new FakeConnector('dsh', [reply('x\n[AGREE]')]);
+  const engine = new DiscussionEngine({
+    config: { turnLimit: 6, models: [modelConfig('dsh', { type: 'dsh', enabled: true })] },
+    cwd: PROJECT_DIR,
+    connectors: new Map([['dsh', dsh]]),
+    store: null,
+    createConnector: () => {
+      throw new Error('unexpected');
+    },
+  });
+  let out = render(engine);
+  assert.match(out, /dsh \(no approvals\)/);
+  assert.match(out, /no approval prompts and can change files without asking/);
+
+  await engine.submit('/off dsh');
+  out = render(engine);
+  assert.ok(!/dsh \(no approvals\)/.test(out));
+
+  await engine.submit('/on dsh');
+  out = render(engine);
+  assert.match(out, /dsh \(no approvals\)/);
+  const warnings = engine
+    .getState()
+    .entries.filter((e) => e.kind === 'info' && e.text.includes('no approval prompts'));
+  assert.equal(warnings.length, 2);
+});

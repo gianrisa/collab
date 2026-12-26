@@ -1,0 +1,192 @@
+export type ModelKind = 'claude-code' | 'dsh' | 'openai';
+
+export interface ModelConfig {
+  name: string;
+  type: ModelKind;
+  command?: string;
+  enabled?: boolean;
+  baseUrl?: string;
+  model?: string;
+  apiKeyEnv?: string;
+}
+
+export interface Config {
+  turnLimit: number;
+  models: ModelConfig[];
+}
+
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface Question {
+  id?: string;
+  header?: string;
+  question: string;
+  detail?: string;
+  options?: QuestionOption[];
+  multiSelect?: boolean;
+}
+
+export interface QuestionAnswer {
+  id?: string;
+  selected: string[];
+  custom?: string;
+}
+
+export interface BaseEntry {
+  id: string;
+  ts: number;
+}
+
+export interface UserEntry extends BaseEntry {
+  kind: 'user';
+  text: string;
+}
+
+export type AgreementMark = 'agree' | 'continue';
+
+export interface AssistantEntry extends BaseEntry {
+  kind: 'assistant';
+  model: string;
+  text: string;
+  mark?: AgreementMark;
+  interrupted?: boolean;
+  elapsedMs?: number;
+}
+
+export interface ToolEntry extends BaseEntry {
+  kind: 'tool';
+  model: string;
+  summary: string;
+}
+
+export interface InfoEntry extends BaseEntry {
+  kind: 'info';
+  text: string;
+}
+
+export interface ErrorEntry extends BaseEntry {
+  kind: 'error';
+  model?: string;
+  text: string;
+}
+
+export interface ApprovalEntry extends BaseEntry {
+  kind: 'approval';
+  model: string;
+  approvalId: string;
+  summary: string;
+  decision?: 'approved' | 'denied' | 'cancelled';
+}
+
+export interface QuestionEntry extends BaseEntry {
+  kind: 'question';
+  model: string;
+  question: Question;
+  index: number;
+  total: number;
+}
+
+export interface AnswerEntry extends BaseEntry {
+  kind: 'answer';
+  model: string;
+  text: string;
+}
+
+export type ChatEntry =
+  | UserEntry
+  | AssistantEntry
+  | ToolEntry
+  | InfoEntry
+  | ErrorEntry
+  | ApprovalEntry
+  | QuestionEntry
+  | AnswerEntry;
+
+export interface HistoryItem {
+  label: string;
+  text: string;
+}
+
+export interface TurnRequest {
+  /** Text sent to stateful agents: introduction (first turn) plus unseen room entries. */
+  prompt: string;
+  /** Room introduction and discussion rules (for stateless agents). */
+  intro: string;
+  /** Full labelled room history (for stateless agents). */
+  history: HistoryItem[];
+}
+
+export type AgentEvent =
+  | { type: 'text_delta'; text: string }
+  | { type: 'tool'; summary: string }
+  | { type: 'tool_error'; text: string }
+  | { type: 'approval'; approvalId: string; summary: string }
+  | { type: 'question'; questionId: string; questions: Question[] }
+  | { type: 'question_cancelled'; questionId: string };
+
+export interface TurnOutcome {
+  reason: 'completed' | 'interrupted' | 'error';
+  error?: string;
+  /** True when the agent cannot be used again until /on <name>. */
+  unavailable?: boolean;
+}
+
+export type TurnEmit = (event: AgentEvent) => void;
+
+export interface Connector {
+  readonly name: string;
+  start(): Promise<void>;
+  sendTurn(request: TurnRequest, emit: TurnEmit): Promise<TurnOutcome>;
+  interrupt(): Promise<void>;
+  answerApproval(approvalId: string, allowed: boolean): Promise<void>;
+  answerQuestion(questionId: string, answers: QuestionAnswer[]): Promise<void>;
+  cancelQuestion(questionId: string): Promise<void>;
+  stop(): Promise<void>;
+}
+
+export type ModelStatus = 'off' | 'idle' | 'starting' | 'speaking' | 'unavailable';
+
+export interface ModelState {
+  name: string;
+  type: ModelKind;
+  enabled: boolean;
+  available: boolean;
+  status: ModelStatus;
+  detail?: string;
+}
+
+export interface PendingApproval {
+  id: string;
+  model: string;
+  summary: string;
+}
+
+export interface PendingQuestion {
+  requestId: string;
+  model: string;
+  questions: Question[];
+  index: number;
+  answers: QuestionAnswer[];
+}
+
+export interface RoomState {
+  sessionId: string;
+  cwd: string;
+  entries: ChatEntry[];
+  models: ModelState[];
+  currentSpeaker: string | null;
+  turn: number;
+  limit: number;
+  limitReached: boolean;
+  streaming: { model: string; text: string } | null;
+  pendingApproval: PendingApproval | null;
+  pendingQuestion: PendingQuestion | null;
+  queued: string[];
+  busy: boolean;
+  active: boolean;
+  turnStartedAt: number | null;
+  mode: 'idle' | 'discussion' | 'mention';
+}

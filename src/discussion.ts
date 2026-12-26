@@ -1,0 +1,1258 @@
+import { randomBytes } from 'node:crypto';
+import { createConnector } from './connectors/index.js';
+import { MemoryStorage, Storage, type EntryStore } from './storage.js';
+import { loadProjectInstructions, type ProjectInstructions } from './instructions.js';
+import { buildIntroduction } from './prompt.js';
+import type {
+  AgreementMark,
+  AnswerEntry,
+  ApprovalEntry,
+  AssistantEntry,
+  ChatEntry,
+  Config,
+  Connector,
+  ErrorEntry,
+  HistoryItem,
+  InfoEntry,
+  ModelConfig,
+  ModelState,
+  ModelStatus,
+  PendingApproval,
+  PendingQuestion,
+  Question,
+  QuestionAnswer,
+  QuestionEntry,
+  RoomState,
+  ToolEntry,
+  TurnEmit,
+  TurnOutcome,
+  TurnRequest,
+  UserEntry,
+} from './types.js';
+import { errorMessage, formatDuration, formatHistoryItem, parseAgreementTag } from './util.js';
+
+interface InternalModel {
+  config: ModelConfig;
+  name: string;
+  connector: Connector;
+  enabled: boolean;
+  available: boolean;
+  status: ModelStatus;
+  detail?: string;
+  started: boolean;
+  firstTurnDone: boolean;
+  lastDelivered: number;
+  lastError?: string;
+}
+
+interface DiscussionState {
+  mode: 'discussion' | 'mention';
+  participants: string[];
+  pointer: number;
+  planIndex: number;
+  turns: number;
+  turnLimit: number;
+  stances: Map<string, AgreementMark>;
+  lastSpokeSeq: Map<string, number>;
+  lastContinueSeq: number;
+  nextSpeakerOverride: string | null;
+  lastSpeaker: string | null;
+  singleShotDoneFor: string | null;
+  pausedAtLimit: boolean;
+  skipNotified: Set<string>;
+}
+
+interface ApprovalItem {
+  id: string;
+  model: string;
+  summary: string;
+  entryId: string;
+}
+
+interface QuestionItem {
+  requestId: string;
+  model: string;
+  questions: Question[];
+  index: number;
+  answers: QuestionAnswer[];
+}
+
+type SelectStep = { type: 'speaker'; model: InternalModel } | { type: 'end'; keep?: boolean };
+
+const HELP_TEXT = [
+  'Commands:',
+  '  /help            show this help',
+  '  /models          show model status',
+  '  /on <name>       enable a model (and clear unavailable)',
+  '  /off <name>      disable a model',
+  '  /limit <n>       set the turn limit',
+  '  /continue        grant another turn limit after "limit reached"',
+  '  /new             start a fresh room and fresh agent sessions',
+  '  /quit            quit (stops started agents)',
+  '',
+  'Input:',
+  '  Enter            send; during a discussion it queues the message for after the current turn',
+  '  @name ...        only the named models reply, once each, in order',
+  '  @all ...         same as unaddressed',
+  '  y + Enter / n + Enter  approve or deny a pending tool request',
+  '  Esc              first cancel a pending request, then interrupt the speaker and stop the discussion',
+  '  PgUp/PgDn        scroll the chat',
+  '  Ctrl+C twice     quit and stop agents',
+].join('\n');
+
+export interface EngineOptions {
+  config: Config;
+  cwd: string;
+  connectors?: Map<string, Connector>;
+  createConnector?: (model: ModelConfig, cwd: string) => Connector;
+  store?: EntryStore | null;
+  storeFactory?: (sessionId: string) => EntryStore;
+  sessionId?: string;
+  clock?: () => number;
+  onQuit?: () => void;
+}
+
+export function makeSessionId(now = new Date()): string {
+  const stamp = now.toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  return `${stamp}-${randomBytes(2).toString('hex')}`;
+}
+
+export class DiscussionEngine {
+  private readonly cwd: string;
+  private readonly models: InternalModel[];
+  private readonly clock: () => number;
+  private readonly storeFactory?: (sessionId: string) => EntryStore;
+  private readonly onQuit?: () => void;
+  private store: EntryStore | null;
+  private sessionId: string;
+  private baseLimit: number;
+  private readonly configuredLimit: number;
+  private lastTurn = 0;
+  private lastLimit: number;
+
+  private entries: ChatEntry[] = [];
+  private agentHistory: HistoryItem[] = [];
+  private idCounter = 0;
+  private listeners = new Set<(state: RoomState) => void>();
+
+  private currentDiscussion: DiscussionState | null = null;
+  private activeLoopPromise: Promise<void> | null = null;
+  private currentSpeaker: InternalModel | null = null;
+  private streaming: { model: string; text: string } | null = null;
+  private queued: string[] = [];
+  private approvalQueue: ApprovalItem[] = [];
+  private questionQueue: QuestionItem[] = [];
+  private turnStartedAt: number | null = null;
+  private interruptRequested = false;
+  private ownerMessageCount = 0;
+  private generation = 0;
+  private turnToken = 0;
+  private turnAssistantIds: string[] = [];
+  private instructions: ProjectInstructions | null = null;
+
+  constructor(options: EngineOptions) {
+    this.cwd = options.cwd;
+    this.clock = options.clock ?? (() => Date.now());
+    this.onQuit = options.onQuit;
+    const sessionId = options.sessionId ?? makeSessionId();
+    this.sessionId = sessionId;
+    this.storeFactory = options.storeFactory;
+    const factory =
+      options.createConnector ?? ((model: ModelConfig, cwd: string) => createConnector(model, cwd));
+    this.models = options.config.models.map((config) => {
+      const injected = options.connectors?.get(config.name);
+      const connector = injected ?? factory(config, options.cwd);
+      return {
+        config,
+        name: config.name,
+        connector,
+        enabled: config.enabled !== false,
+        available: true,
+        status: config.enabled !== false ? 'idle' : 'off',
+        detail: modelDetail(config),
+        started: false,
+        firstTurnDone: false,
+        lastDelivered: 0,
+      };
+    });
+    this.baseLimit = options.config.turnLimit;
+    this.configuredLimit = options.config.turnLimit;
+    this.lastLimit = this.baseLimit;
+    if (options.store === null) {
+      this.store = null;
+    } else if (options.store) {
+      this.store = options.store;
+    } else if (options.storeFactory) {
+      this.store = options.storeFactory(this.sessionId);
+    } else {
+      this.store = new Storage(this.sessionId);
+    }
+    this.loadInstructions();
+    this.addDshWarnings();
+  }
+
+  subscribe(listener: (state: RoomState) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  getState(): RoomState {
+    const d = this.currentDiscussion;
+    return {
+      sessionId: this.sessionId,
+      cwd: this.cwd,
+      entries: [...this.entries],
+      models: this.models.map((m) => this.modelState(m)),
+      currentSpeaker: this.currentSpeaker?.name ?? null,
+      turn: d?.turns ?? this.lastTurn,
+      limit: d?.turnLimit ?? this.lastLimit,
+      limitReached: !!d?.pausedAtLimit,
+      streaming: this.streaming ? { ...this.streaming } : null,
+      pendingApproval: this.pendingApproval(),
+      pendingQuestion: this.pendingQuestion(),
+      queued: [...this.queued],
+      busy: this.activeLoopPromise !== null,
+      active: this.activeLoopPromise !== null,
+      turnStartedAt: this.turnStartedAt,
+      mode: d ? d.mode : 'idle',
+    };
+  }
+
+  private emitChange(): void {
+    if (this.listeners.size === 0) return;
+    const state = this.getState();
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(state);
+      } catch {
+        /* a listener must not break the room */
+      }
+    }
+  }
+
+  private modelState(m: InternalModel): ModelState {
+    let status: ModelStatus = m.status;
+    if (!m.enabled) status = 'off';
+    else if (!m.available) status = 'unavailable';
+    else if (this.currentSpeaker?.name === m.name) status = 'speaking';
+    else if (status === 'off' || status === 'unavailable' || status === 'speaking') status = 'idle';
+    return {
+      name: m.name,
+      type: m.config.type,
+      enabled: m.enabled,
+      available: m.available,
+      status,
+      detail: m.detail,
+    };
+  }
+
+  private pendingApproval(): PendingApproval | null {
+    const a = this.approvalQueue[0];
+    return a ? { id: a.id, model: a.model, summary: a.summary } : null;
+  }
+
+  private pendingQuestion(): PendingQuestion | null {
+    const q = this.questionQueue[0];
+    if (!q) return null;
+    return {
+      requestId: q.requestId,
+      model: q.model,
+      questions: q.questions,
+      index: q.index,
+      answers: [...q.answers],
+    };
+  }
+
+  private findModel(name: string): InternalModel | undefined {
+    return this.models.find((m) => m.name === name);
+  }
+
+  private nextEntryId(): string {
+    this.idCounter += 1;
+    return `e${this.idCounter}`;
+  }
+
+  private addEntry<T extends ChatEntry>(
+    partial: Omit<T, 'id' | 'ts'> & { kind: T['kind'] },
+  ): T {
+    const entry = { ...partial, id: this.nextEntryId(), ts: this.clock() } as T;
+    this.entries.push(entry);
+    try {
+      this.store?.append(entry);
+    } catch {
+      /* storage failures must not take down the room */
+    }
+    if (entry.kind === 'user') {
+      this.agentHistory.push({ label: 'owner', text: entry.text });
+    } else if (entry.kind === 'assistant') {
+      if (entry.text.trim()) this.agentHistory.push({ label: entry.model, text: entry.text });
+      if (this.currentSpeaker?.name === entry.model) this.turnAssistantIds.push(entry.id);
+    } else if (entry.kind === 'tool') {
+      this.agentHistory.push({ label: `${entry.model} tool`, text: entry.summary });
+    } else if (entry.kind === 'answer') {
+      this.agentHistory.push({
+        label: 'owner',
+        text: `answered ${entry.model}'s question: ${entry.text}`,
+      });
+    }
+    this.emitChange();
+    return entry;
+  }
+
+  private addInfo(text: string): InfoEntry {
+    return this.addEntry<InfoEntry>({ kind: 'info', text });
+  }
+
+  private addError(text: string, model?: string): ErrorEntry {
+    return this.addEntry<ErrorEntry>({ kind: 'error', model, text });
+  }
+
+  private addAssistant(
+    model: string,
+    text: string,
+    extra: Partial<Pick<AssistantEntry, 'mark' | 'interrupted' | 'elapsedMs'>> = {},
+  ): AssistantEntry {
+    return this.addEntry<AssistantEntry>({
+      kind: 'assistant',
+      model,
+      text,
+      ...extra,
+    });
+  }
+
+  /** Read once per room, so every model works from the same version. */
+  private loadInstructions(): void {
+    this.instructions = null;
+    try {
+      this.instructions = loadProjectInstructions(this.cwd);
+    } catch (err) {
+      this.addError(errorMessage(err));
+      return;
+    }
+    if (!this.instructions) return;
+    const { path, hidden } = this.instructions;
+    const note = hidden > 0 ? ` (too long: the last ${hidden} characters are left out)` : '';
+    this.addInfo(`Every model gets the project instructions in ${path}${note}.`);
+  }
+
+  // ── input and commands ──
+
+  async submit(text: string): Promise<void> {
+    const line = text.trim();
+    if (!line) return;
+    if (this.questionQueue.length > 0) {
+      await this.answerQuestion(line);
+      return;
+    }
+    if (this.approvalQueue.length > 0) {
+      if (/^[yn]$/i.test(line)) {
+        await this.answerApproval(line.toLowerCase() === 'y');
+        return;
+      }
+      this.queued.push(line);
+      this.emitChange();
+      return;
+    }
+    if (line.startsWith('/')) {
+      await this.executeCommand(line);
+      return;
+    }
+    if (this.activeLoopPromise) {
+      this.queued.push(line);
+      this.emitChange();
+      return;
+    }
+    await this.startFromOwnerText(line);
+  }
+
+  private async executeCommand(line: string): Promise<void> {
+    const parts = line.split(/\s+/);
+    const cmd = parts[0];
+    const arg = parts.slice(1).join(' ').trim();
+    switch (cmd) {
+      case '/help':
+        this.addInfo(HELP_TEXT);
+        return;
+      case '/models':
+        this.addInfo(this.modelsReport());
+        return;
+      case '/on':
+        await this.commandOn(arg);
+        return;
+      case '/off':
+        this.commandOff(arg);
+        return;
+      case '/limit':
+        await this.commandLimit(arg);
+        return;
+      case '/continue':
+        await this.commandContinue();
+        return;
+      case '/new':
+        await this.commandNew();
+        return;
+      case '/quit':
+        this.onQuit?.();
+        return;
+      default:
+        this.addInfo(`Unknown command ${cmd}. Type /help for commands.`);
+    }
+  }
+
+  private modelsReport(): string {
+    const lines = ['Models:'];
+    for (const m of this.models) {
+      const st = this.modelState(m);
+      const flags = `${st.enabled ? 'on' : 'off'}${st.available ? '' : ', unavailable'}`;
+      const detail = st.detail ? ` — ${st.detail}` : '';
+      lines.push(`  ${m.name} (${m.config.type}) [${st.status}; ${flags}]${detail}`);
+    }
+    return lines.join('\n');
+  }
+
+  private async commandOn(name: string): Promise<void> {
+    if (!name) {
+      this.addInfo('Usage: /on <name>');
+      return;
+    }
+    const model = this.findModel(name);
+    if (!model) {
+      this.addError(`Unknown model "${name}".`);
+      return;
+    }
+    const wasEnabled = model.enabled;
+    const wasAvailable = model.available;
+    const changed = !wasEnabled || !wasAvailable;
+    if (changed) {
+      try {
+        await model.connector.stop();
+      } catch {
+        /* starting fresh is enough */
+      }
+      model.started = false;
+      model.firstTurnDone = false;
+      model.lastDelivered = 0;
+    }
+    model.enabled = true;
+    model.available = true;
+    model.lastError = undefined;
+    if (model.status === 'off' || model.status === 'unavailable') model.status = 'idle';
+    if (!wasEnabled || !wasAvailable) this.addInfo(`${name} is on.`);
+    else this.addInfo(`${name} is already on.`);
+    if (changed && model.config.type === 'dsh') {
+      this.addDshWarning(name);
+    }
+    const d = this.currentDiscussion;
+    if (d && d.mode === 'discussion' && !d.participants.includes(name)) {
+      d.participants.push(name);
+      d.skipNotified.delete(name);
+    }
+    this.emitChange();
+  }
+
+  private commandOff(name: string): void {
+    if (!name) {
+      this.addInfo('Usage: /off <name>');
+      return;
+    }
+    const model = this.findModel(name);
+    if (!model) {
+      this.addError(`Unknown model "${name}".`);
+      return;
+    }
+    if (!model.enabled) {
+      this.addInfo(`${name} is already off.`);
+      return;
+    }
+    model.enabled = false;
+    model.status = 'off';
+    this.addInfo(`${name} is off.`);
+    this.emitChange();
+  }
+
+  private async commandLimit(arg: string): Promise<void> {
+    if (!/^[1-9]\d*$/.test(arg)) {
+      this.addInfo('Usage: /limit <positive integer>');
+      return;
+    }
+    const n = Number(arg);
+    this.baseLimit = n;
+    const d = this.currentDiscussion;
+    if (!d) {
+      this.lastLimit = n;
+      this.addInfo(`Turn limit set to ${n}.`);
+      return;
+    }
+    d.turnLimit = n;
+    this.lastLimit = n;
+    if (d.pausedAtLimit && d.turns < n) {
+      d.pausedAtLimit = false;
+      this.addInfo(`Turn limit set to ${n}. Continuing.`);
+      await this.runLoop();
+    } else {
+      this.addInfo(`Turn limit set to ${n}.`);
+    }
+  }
+
+  private async commandContinue(): Promise<void> {
+    const d = this.currentDiscussion;
+    if (!d) {
+      this.addInfo('Nothing to continue.');
+      return;
+    }
+    d.turnLimit += this.baseLimit;
+    this.lastLimit = d.turnLimit;
+    if (d.pausedAtLimit) {
+      d.pausedAtLimit = false;
+      this.addInfo(`Continuing (turn limit raised to ${d.turnLimit}).`);
+      await this.runLoop();
+      return;
+    }
+    if (this.activeLoopPromise) {
+      this.addInfo(`Turn limit raised to ${d.turnLimit}.`);
+      return;
+    }
+    this.addInfo('Nothing to continue.');
+  }
+
+  private async commandNew(): Promise<void> {
+    this.generation++;
+    this.turnToken++;
+    this.interruptRequested = false;
+    this.currentDiscussion = null;
+    this.currentSpeaker = null;
+    this.streaming = null;
+    this.queued = [];
+    this.approvalQueue = [];
+    this.questionQueue = [];
+    this.turnStartedAt = null;
+    this.ownerMessageCount = 0;
+    this.baseLimit = this.configuredLimit;
+    this.lastTurn = 0;
+    this.lastLimit = this.baseLimit;
+    const activeLoop = this.activeLoopPromise;
+    this.activeLoopPromise = null;
+    const models = this.models;
+    await Promise.allSettled(models.map((m) => m.connector.stop()));
+    if (activeLoop) await activeLoop.catch(() => undefined);
+    this.entries = [];
+    this.agentHistory = [];
+    this.turnAssistantIds = [];
+    this.idCounter = 0;
+    for (const m of models) {
+      m.started = false;
+      m.firstTurnDone = false;
+      m.lastDelivered = 0;
+      m.available = true;
+      m.lastError = undefined;
+      m.status = m.enabled ? 'idle' : 'off';
+    }
+    this.sessionId = makeSessionId();
+    if (this.storeFactory) this.store = this.storeFactory(this.sessionId);
+    else if (this.store instanceof Storage) this.store = new Storage(this.sessionId, this.store.dir);
+    this.addInfo('New room started.');
+    this.loadInstructions();
+    this.addDshWarnings();
+    this.emitChange();
+  }
+
+  // ── starting/stopping discussions ──
+
+  private async startFromOwnerText(text: string): Promise<void> {
+    if (!this.startDiscussionState(text)) return;
+    await this.runLoop();
+  }
+
+  private startDiscussionState(text: string): boolean {
+    this.ownerMessageCount += 1;
+    this.lastTurn = 0;
+    this.lastLimit = this.baseLimit;
+    this.addEntry<UserEntry>({ kind: 'user', text });
+    const mentions = this.extractOwnerMentions(text);
+    if (mentions.unaddressed) {
+      const enabled = this.models.filter((m) => m.enabled && m.available);
+      for (const model of this.models) {
+        if (model.enabled && !model.available) {
+          this.addError(`${model.name} is unavailable; skipping.`, model.name);
+        }
+      }
+      if (enabled.length === 0) {
+        this.addError('No models are enabled and available. Use /on <name>.');
+        return false;
+      }
+      const offset = (this.ownerMessageCount - 1) % enabled.length;
+      const rotated = [...enabled.slice(offset), ...enabled.slice(0, offset)];
+      this.currentDiscussion = {
+        mode: 'discussion',
+        participants: rotated.map((m) => m.name),
+        pointer: -1,
+        planIndex: 0,
+        turns: 0,
+        turnLimit: this.baseLimit,
+        stances: new Map(),
+        lastSpokeSeq: new Map(),
+        lastContinueSeq: 0,
+        nextSpeakerOverride: null,
+        lastSpeaker: null,
+        singleShotDoneFor: null,
+        pausedAtLimit: false,
+        skipNotified: new Set(),
+      };
+      this.emitChange();
+      return true;
+    }
+    const named: string[] = [];
+    for (const name of mentions.names) {
+      const model = this.findModel(name);
+      if (!model) continue;
+      if (!model.enabled || !model.available) {
+        this.addError(
+          `${name} is ${!model.enabled ? 'off' : 'unavailable'}; skipping.`,
+          name,
+        );
+        continue;
+      }
+      if (!named.includes(name)) named.push(name);
+    }
+    if (named.length === 0) return false;
+    this.currentDiscussion = {
+      mode: 'mention',
+      participants: named,
+      pointer: -1,
+      planIndex: 0,
+      turns: 0,
+      turnLimit: named.length,
+      stances: new Map(),
+      lastSpokeSeq: new Map(),
+      lastContinueSeq: 0,
+      nextSpeakerOverride: null,
+      lastSpeaker: null,
+      singleShotDoneFor: null,
+      pausedAtLimit: false,
+      skipNotified: new Set(),
+    };
+    this.emitChange();
+    return true;
+  }
+
+  private extractOwnerMentions(text: string): { unaddressed: boolean; names: string[] } {
+    const re = /@([a-z0-9_-]+)/g;
+    const names: string[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text))) {
+      const token = m[1];
+      if (token === 'all') return { unaddressed: true, names: [] };
+      if (this.models.some((model) => model.name === token)) names.push(token);
+    }
+    if (names.length === 0) return { unaddressed: true, names: [] };
+    return { unaddressed: false, names };
+  }
+
+  private async runLoop(): Promise<void> {
+    if (this.activeLoopPromise) {
+      await this.activeLoopPromise;
+      return;
+    }
+    const loop = (async () => {
+      await Promise.resolve();
+      await this.driveDiscussion();
+    })();
+    this.activeLoopPromise = loop;
+    this.emitChange();
+    try {
+      await loop;
+    } finally {
+      if (this.activeLoopPromise === loop) {
+        this.activeLoopPromise = null;
+        this.emitChange();
+      }
+    }
+  }
+
+  private async driveDiscussion(): Promise<void> {
+    const gen = this.generation;
+    while (true) {
+      if (gen !== this.generation) break;
+      if (!this.currentDiscussion) {
+        if (this.queued.length === 0) break;
+        const next = this.queued.shift()!;
+        if (!this.startDiscussionState(next)) {
+          if (this.queued.length === 0) break;
+          continue;
+        }
+      } else if (this.queued.length > 0) {
+        const next = this.queued.shift()!;
+        this.currentDiscussion = null;
+        if (!this.startDiscussionState(next)) {
+          if (this.queued.length === 0) break;
+          continue;
+        }
+      }
+      const d = this.currentDiscussion!;
+      if (this.interruptRequested) {
+        this.interruptRequested = false;
+        this.currentDiscussion = null;
+        break;
+      }
+      const step = this.selectNextSpeaker(d);
+      if (step.type === 'end') {
+        if (step.keep) {
+          // paused at turn limit; keep state for /continue
+        } else {
+          this.currentDiscussion = null;
+        }
+        break;
+      }
+      await this.runTurn(step.model, d);
+      if (gen !== this.generation) break;
+      if (this.currentSpeaker === null && this.currentDiscussion && this.currentDiscussion.pausedAtLimit) {
+        break;
+      }
+      if (this.currentDiscussion && this.currentDiscussion.mode === 'mention') {
+        // mention mode continues until plan exhausted (handled by selectNextSpeaker)
+      }
+    }
+  }
+
+  private selectNextSpeaker(d: DiscussionState): SelectStep {
+    if (d.mode === 'mention') {
+      while (d.planIndex < d.participants.length) {
+        const name = d.participants[d.planIndex++];
+        const model = this.findModel(name);
+        if (!model) continue;
+        if (!model.enabled || !model.available) {
+          this.addError(`${name} is ${!model.enabled ? 'off' : 'unavailable'}; skipping.`, name);
+          continue;
+        }
+        return { type: 'speaker', model };
+      }
+      return { type: 'end' };
+    }
+    const active = d.participants
+      .map((name) => this.findModel(name))
+      .filter((m): m is InternalModel => !!m && m.enabled && m.available);
+    if (active.length === 0) {
+      this.addError('No models are available.');
+      return { type: 'end' };
+    }
+    const agreed = d.participants.every((name) => {
+      const model = this.findModel(name);
+      if (!model || !model.enabled || !model.available) return true;
+      if (d.stances.get(name) !== 'agree') return false;
+      const lastSpoke = d.lastSpokeSeq.get(name) ?? 0;
+      return lastSpoke > d.lastContinueSeq;
+    });
+    if (active.length > 1 && d.turns > 0 && agreed) {
+      this.addInfo('All models agree.');
+      return { type: 'end' };
+    }
+    if (d.turns >= d.turnLimit) {
+      d.pausedAtLimit = true;
+      this.addInfo(
+        `Turn limit reached (${d.turnLimit}). Type /continue for ${this.baseLimit} more turns.`,
+      );
+      return { type: 'end', keep: true };
+    }
+    if (active.length === 1) {
+      const only = active[0];
+      if (d.singleShotDoneFor === only.name) return { type: 'end' };
+      d.singleShotDoneFor = only.name;
+      return { type: 'speaker', model: only };
+    }
+    d.singleShotDoneFor = null;
+    if (d.nextSpeakerOverride) {
+      const override = d.nextSpeakerOverride;
+      d.nextSpeakerOverride = null;
+      const model = this.findModel(override);
+      if (
+        model &&
+        model.enabled &&
+        model.available &&
+        d.participants.includes(override) &&
+        override !== d.lastSpeaker
+      ) {
+        d.pointer = d.participants.indexOf(override);
+        return { type: 'speaker', model };
+      }
+    }
+    const len = d.participants.length;
+    for (let i = 1; i <= len; i++) {
+      const idx = (d.pointer + i) % len;
+      const name = d.participants[idx];
+      const model = this.findModel(name);
+      if (!model) continue;
+      if (!model.enabled || !model.available) {
+        if (!d.skipNotified.has(name)) {
+          d.skipNotified.add(name);
+          this.addError(
+            `${name} is ${!model.enabled ? 'off' : 'unavailable'}; skipping.`,
+            name,
+          );
+        }
+        continue;
+      }
+      d.pointer = idx;
+      return { type: 'speaker', model };
+    }
+    this.addError('No models are available.');
+    return { type: 'end' };
+  }
+
+  // ── turn execution ──
+
+  private buildTurnRequest(model: InternalModel): TurnRequest {
+    const others = this.models.filter((m) => m.enabled && m.name !== model.name).map((m) => m.name);
+    const intro = buildIntroduction(model.name, others, this.instructions);
+    const fullReplay = !model.firstTurnDone;
+    const unseen = fullReplay
+      ? this.agentHistory.map((h) => ({ ...h }))
+      : this.agentHistory
+          .slice(model.lastDelivered)
+          .filter((h) => h.label !== model.name && h.label !== `${model.name} tool`);
+    model.lastDelivered = this.agentHistory.length;
+    const lines = unseen.map(formatHistoryItem);
+    let firstIntro = '';
+    if (fullReplay) {
+      model.firstTurnDone = true;
+      firstIntro = intro;
+    }
+    const promptParts: string[] = [];
+    if (firstIntro) promptParts.push(firstIntro);
+    if (lines.length > 0) {
+      promptParts.push((firstIntro ? 'New messages:\n' : '') + lines.join('\n'));
+    } else if (!firstIntro) {
+      promptParts.push('(no new messages)');
+    }
+    const prompt = promptParts.join('\n\n');
+    const history = this.agentHistory.map((h) => ({ ...h }));
+    return { prompt, intro, history };
+  }
+
+  private async runTurn(model: InternalModel, d: DiscussionState): Promise<void> {
+    d.turns += 1;
+    this.lastTurn = d.turns;
+    this.lastLimit = d.turnLimit;
+    const turnNo = d.turns;
+    d.lastSpeaker = model.name;
+    this.turnToken += 1;
+    const token = this.turnToken;
+    const gen = this.generation;
+    this.currentSpeaker = model;
+    model.status = 'starting';
+    this.turnStartedAt = this.clock();
+    this.turnAssistantIds = [];
+    this.streaming = null;
+    this.emitChange();
+
+    const emit: TurnEmit = (ev) => {
+      if (this.generation !== gen || this.turnToken !== token) return;
+      if (this.interruptRequested) return;
+      this.handleAgentEvent(model, ev);
+    };
+    let outcome: TurnOutcome;
+    try {
+      if (!model.started) {
+        model.status = 'starting';
+        this.emitChange();
+        await model.connector.start();
+        model.started = true;
+      }
+      if (this.generation !== gen || this.turnToken !== token) return;
+      model.status = 'speaking';
+      this.emitChange();
+      const request = this.buildTurnRequest(model);
+      outcome = await model.connector.sendTurn(request, emit);
+    } catch (err) {
+      outcome = {
+        reason: 'error',
+        error: errorMessage(err),
+        unavailable: !model.started,
+      };
+    }
+    if (this.generation !== gen || this.turnToken !== token) return;
+
+    const elapsedMs = Math.max(0, this.clock() - (this.turnStartedAt ?? this.clock()));
+    if (this.interruptRequested && outcome.reason !== 'interrupted') {
+      outcome = { reason: 'interrupted' };
+    }
+    if (outcome.reason === 'completed') {
+      this.finishCompletedTurn(model, d, turnNo, elapsedMs);
+    } else if (outcome.reason === 'interrupted') {
+      this.finishInterruptedTurn(model, elapsedMs);
+      this.cancelPendingInteractions();
+      this.currentDiscussion = null;
+    } else {
+      this.finishErrorTurn(model, d, turnNo, elapsedMs, outcome);
+    }
+    this.cleanupPendingAfterTurn();
+    this.streaming = null;
+    this.currentSpeaker = null;
+    model.status = !model.enabled ? 'off' : !model.available ? 'unavailable' : 'idle';
+    if (model.status === 'unavailable') d.skipNotified.delete(model.name);
+    this.turnStartedAt = null;
+    this.interruptRequested = false;
+    this.turnAssistantIds = [];
+    this.emitChange();
+  }
+
+  private handleAgentEvent(model: InternalModel, ev: Parameters<TurnEmit>[0]): void {
+    switch (ev.type) {
+      case 'text_delta': {
+        if (!this.streaming) this.streaming = { model: model.name, text: '' };
+        this.streaming.text += ev.text;
+        this.emitChange();
+        return;
+      }
+      case 'tool': {
+        this.finalizeIntermediateText(model);
+        this.addEntry<ToolEntry>({ kind: 'tool', model: model.name, summary: ev.summary });
+        return;
+      }
+      case 'tool_error': {
+        this.addError(ev.text, model.name);
+        return;
+      }
+      case 'approval': {
+        const entry = this.addEntry<ApprovalEntry>({
+          kind: 'approval',
+          model: model.name,
+          approvalId: ev.approvalId,
+          summary: ev.summary,
+        });
+        this.approvalQueue.push({
+          id: ev.approvalId,
+          model: model.name,
+          summary: ev.summary,
+          entryId: entry.id,
+        });
+        this.emitChange();
+        return;
+      }
+      case 'question': {
+        for (let i = 0; i < ev.questions.length; i++) {
+          this.addEntry<QuestionEntry>({
+            kind: 'question',
+            model: model.name,
+            question: ev.questions[i],
+            index: i,
+            total: ev.questions.length,
+          });
+        }
+        this.questionQueue.push({
+          requestId: ev.questionId,
+          model: model.name,
+          questions: ev.questions,
+          index: 0,
+          answers: [],
+        });
+        this.emitChange();
+        return;
+      }
+      case 'question_cancelled': {
+        const idx = this.questionQueue.findIndex((q) => q.requestId === ev.questionId);
+        if (idx >= 0) {
+          const [removed] = this.questionQueue.splice(idx, 1);
+          this.addInfo(`Question from ${removed.model} was cancelled.`);
+        }
+        this.emitChange();
+        return;
+      }
+    }
+  }
+
+  private finalizeIntermediateText(model: InternalModel): void {
+    const s = this.streaming;
+    if (!s) return;
+    this.streaming = null;
+    const text = s.text.replace(/\s+$/, '');
+    if (text.trim()) {
+      this.addAssistant(model.name, text);
+    }
+  }
+
+  private finishCompletedTurn(
+    model: InternalModel,
+    d: DiscussionState,
+    turnNo: number,
+    elapsedMs: number,
+  ): void {
+    const s = this.streaming;
+    this.streaming = null;
+    let mark: AgreementMark = 'continue';
+    let finalText = '';
+    if (s) {
+      const parsed = parseAgreementTag(s.text);
+      mark = parsed.mark;
+      finalText = parsed.text;
+      this.addAssistant(model.name, finalText, { mark, elapsedMs });
+    } else if (this.turnAssistantIds.length > 0) {
+      const lastId = this.turnAssistantIds[this.turnAssistantIds.length - 1];
+      const last = this.entries.find((e) => e.id === lastId);
+      if (last && last.kind === 'assistant') last.mark = 'continue';
+      mark = 'continue';
+    } else {
+      this.addAssistant(model.name, '', { mark: 'continue', elapsedMs });
+    }
+    if (finalText) this.parseModelMention(finalText, d, model.name);
+    d.stances.set(model.name, mark);
+    d.lastSpokeSeq.set(model.name, turnNo);
+    if (mark === 'continue') d.lastContinueSeq = turnNo;
+  }
+
+  private finishInterruptedTurn(model: InternalModel, elapsedMs: number): void {
+    const s = this.streaming;
+    this.streaming = null;
+    if (s) {
+      const text = s.text.replace(/\s+$/, '');
+      this.addAssistant(model.name, text, { interrupted: true, elapsedMs });
+    } else if (this.turnAssistantIds.length > 0) {
+      const lastId = this.turnAssistantIds[this.turnAssistantIds.length - 1];
+      const last = this.entries.find((e) => e.id === lastId);
+      if (last && last.kind === 'assistant') last.interrupted = true;
+    } else {
+      this.addInfo(`${model.name} interrupted.`);
+    }
+  }
+
+  private finishErrorTurn(
+    model: InternalModel,
+    d: DiscussionState,
+    turnNo: number,
+    elapsedMs: number,
+    outcome: TurnOutcome,
+  ): void {
+    const s = this.streaming;
+    this.streaming = null;
+    if (s) {
+      const text = s.text.replace(/\s+$/, '');
+      if (text) this.addAssistant(model.name, text, { elapsedMs });
+    }
+    this.addError(outcome.error || 'turn failed', model.name);
+    if (outcome.unavailable) {
+      model.available = false;
+      model.status = 'unavailable';
+      model.lastError = outcome.error;
+    } else {
+      d.stances.set(model.name, 'continue');
+      d.lastSpokeSeq.set(model.name, turnNo);
+      d.lastContinueSeq = turnNo;
+    }
+  }
+
+  private parseModelMention(text: string, d: DiscussionState, speakerName: string): void {
+    if (d.mode !== 'discussion') return;
+    const re = /@([a-z0-9_-]+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text))) {
+      const name = m[1];
+      if (name === speakerName || !d.participants.includes(name)) continue;
+      const model = this.findModel(name);
+      if (!model || !model.enabled || !model.available) continue;
+      d.nextSpeakerOverride = name;
+      return;
+    }
+  }
+
+  // ── approvals and questions ──
+
+  private findApprovalEntry(entryId: string): ApprovalEntry | undefined {
+    const entry = this.entries.find((e) => e.id === entryId);
+    return entry && entry.kind === 'approval' ? entry : undefined;
+  }
+
+  async answerApproval(allowed: boolean): Promise<void> {
+    const item = this.approvalQueue.shift();
+    if (!item) return;
+    const entry = this.findApprovalEntry(item.entryId);
+    if (entry) entry.decision = allowed ? 'approved' : 'denied';
+    const model = this.findModel(item.model);
+    if (model) {
+      try {
+        await model.connector.answerApproval(item.id, allowed);
+      } catch (err) {
+        this.addError(errorMessage(err), item.model);
+      }
+    }
+    this.emitChange();
+  }
+
+  async answerQuestion(line: string): Promise<void> {
+    const item = this.questionQueue[0];
+    if (!item) return;
+    const question = item.questions[item.index];
+    const options = question?.options ?? [];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      this.addInfo('Type an answer or choose a number.');
+      return;
+    }
+    let answer: QuestionAnswer | null = null;
+    if (options.length > 0 && /^\d+(\s*,\s*\d+)*$/.test(trimmed)) {
+      const nums = trimmed.split(',').map((s) => Number(s.trim()));
+      if (nums.every((n) => Number.isInteger(n) && n >= 1 && n <= options.length)) {
+        const picks = question.multiSelect ? [...new Set(nums)] : [nums[0]];
+        answer = {
+          id: question.id,
+          selected: picks.map((n) => options[n - 1].label),
+        };
+      }
+    }
+    if (!answer) {
+      answer = { id: question.id, selected: [], custom: trimmed };
+    }
+    item.answers.push(answer);
+    item.index += 1;
+    const echo = answer.selected.length > 0 ? answer.selected.join(', ') : answer.custom ?? '';
+    this.addEntry<AnswerEntry>({ kind: 'answer', model: item.model, text: echo });
+    if (item.index >= item.questions.length) {
+      this.questionQueue.shift();
+      const model = this.findModel(item.model);
+      if (model) {
+        try {
+          await model.connector.answerQuestion(item.requestId, item.answers);
+        } catch (err) {
+          this.addError(errorMessage(err), item.model);
+        }
+      }
+    }
+    this.emitChange();
+  }
+
+  private async cancelCurrentQuestion(): Promise<void> {
+    const item = this.questionQueue.shift();
+    if (!item) return;
+    const model = this.findModel(item.model);
+    if (model) {
+      try {
+        await model.connector.cancelQuestion(item.requestId);
+      } catch (err) {
+        this.addError(errorMessage(err), item.model);
+      }
+    }
+    this.addInfo('Question cancelled.');
+    this.emitChange();
+  }
+
+  private cancelPendingInteractions(): void {
+    for (const item of this.approvalQueue) {
+      const entry = this.findApprovalEntry(item.entryId);
+      if (entry && !entry.decision) entry.decision = 'cancelled';
+    }
+    if (this.approvalQueue.length > 0) this.approvalQueue = [];
+    if (this.questionQueue.length > 0) {
+      const count = this.questionQueue.length;
+      this.questionQueue = [];
+      this.addInfo(count === 1 ? 'Question cancelled.' : 'Questions cancelled.');
+    }
+    this.emitChange();
+  }
+
+  private cleanupPendingAfterTurn(): void {
+    // Anything left unanswered when a turn ends can never be answered anymore.
+    for (const item of this.approvalQueue) {
+      const entry = this.findApprovalEntry(item.entryId);
+      if (entry && !entry.decision) entry.decision = 'cancelled';
+    }
+    this.approvalQueue = [];
+    if (this.questionQueue.length > 0) {
+      this.questionQueue = [];
+      this.addInfo('Question cancelled.');
+    }
+  }
+
+  // ── interrupt ──
+
+  async interrupt(): Promise<void> {
+    // Esc first rejects/cancels the pending request; only the next Esc
+    // interrupts the speaker and stops the discussion.
+    if (this.questionQueue.length > 0) {
+      await this.cancelCurrentQuestion();
+      return;
+    }
+    if (this.approvalQueue.length > 0) {
+      await this.answerApproval(false);
+      return;
+    }
+    if (!this.currentSpeaker && !this.activeLoopPromise) {
+      if (this.currentDiscussion?.pausedAtLimit) {
+        this.currentDiscussion = null;
+        this.emitChange();
+      }
+      return;
+    }
+    this.interruptRequested = true;
+    for (const item of this.approvalQueue) {
+      const entry = this.findApprovalEntry(item.entryId);
+      if (entry && !entry.decision) entry.decision = 'cancelled';
+    }
+    this.approvalQueue = [];
+    if (this.questionQueue.length > 0) {
+      this.questionQueue = [];
+      this.addInfo('Question cancelled.');
+    }
+    const speaker = this.currentSpeaker;
+    this.emitChange();
+    if (speaker) {
+      try {
+        await speaker.connector.interrupt();
+      } catch (err) {
+        this.addError(errorMessage(err), speaker.name);
+      }
+    }
+    const loop = this.activeLoopPromise;
+    if (loop) {
+      try {
+        await loop;
+      } catch {
+        /* ignore */
+      }
+    }
+    this.emitChange();
+  }
+
+  private addDshWarning(name: string): void {
+    this.addInfo(`${name} has no approval prompts and can change files without asking.`);
+  }
+
+  private addDshWarnings(): void {
+    for (const m of this.models) {
+      if (m.enabled && m.config.type === 'dsh') this.addDshWarning(m.name);
+    }
+  }
+
+  // ── shutdown ──
+
+  async shutdown(): Promise<void> {
+    this.generation++;
+    this.turnToken++;
+    this.interruptRequested = true;
+    this.currentDiscussion = null;
+    this.queued = [];
+    this.approvalQueue = [];
+    this.questionQueue = [];
+    this.currentSpeaker = null;
+    this.streaming = null;
+    const activeLoop = this.activeLoopPromise;
+    this.activeLoopPromise = null;
+    const stops = this.models.map((m) => m.connector.stop().catch(() => undefined));
+    await Promise.allSettled([...stops, activeLoop?.catch(() => undefined)]);
+    this.emitChange();
+  }
+}
+
+function modelDetail(config: ModelConfig): string {
+  switch (config.type) {
+    case 'dsh':
+      return 'default permissions may run commands without asking';
+    case 'claude-code':
+      return 'tool approvals via manual mode';
+    case 'openai':
+      return 'chat only (no tools)';
+    default:
+      return '';
+  }
+}
+
+// Keep unused imports referenced for type-only clarity in tests/docs.
+export type { HistoryItem };
+export { MemoryStorage };
