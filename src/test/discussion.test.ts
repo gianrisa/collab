@@ -33,6 +33,7 @@ function makeEngine(
     clock?: () => number;
     helper?: string;
     types?: Record<string, ModelKind>;
+    random?: () => number;
     createHelperConnector?: (model: ModelConfig, cwd: string) => Connector;
   } = {},
 ): DiscussionEngine {
@@ -48,6 +49,7 @@ function makeEngine(
   };
   const map = new Map(connectors.map((c) => [c.name, c]));
   return new DiscussionEngine({
+    random: options.random ?? (() => 0),
     config,
     cwd: options.cwd ?? '/tmp/collab-test',
     connectors: map,
@@ -1110,6 +1112,7 @@ test('/off and /on change who participates; /models reports status and dsh cavea
     ],
   };
   const engine = new DiscussionEngine({
+    random: () => 0,
     config,
     cwd: '/tmp/collab-test',
     connectors: new Map([
@@ -2764,4 +2767,48 @@ test('/new while the helper is starting does not put the old helper message in t
   assert.ok(!state.entries.some((e) => e.kind === 'user' && e.text === 'old task'));
   assert.ok(state.entries.every((e) => e.kind === 'info'));
   assert.equal(helperConn.calls.length, 0);
+});
+
+/** Models that always agree, and a list of who opened each exchange. */
+function starterRoom(
+  names: string[],
+  options: { random?: () => number; enabled?: Record<string, boolean> } = {},
+): { engine: DiscussionEngine; opener: (text: string) => Promise<string> } {
+  const connectors = names.map((n) => new FakeConnector(n, reply('ok\n[AGREE]')));
+  const engine = makeEngine(connectors, options);
+  const opener = async (text: string): Promise<string> => {
+    const before = assistants(engine.getState()).length;
+    await engine.submit(text);
+    return assistants(engine.getState())[before].model;
+  };
+  return { engine, opener };
+}
+
+test('@name messages do not change who opens the next room message', async () => {
+  const { opener } = starterRoom(['a', 'b']);
+  assert.equal(await opener('one'), 'a');
+  assert.equal(await opener('@a just you'), 'a');
+  assert.equal(await opener('two'), 'b');
+  assert.equal(await opener('@b just you'), 'b');
+  assert.equal(await opener('@a and you'), 'a');
+  assert.equal(await opener('@all three'), 'a');
+  assert.equal(await opener('four'), 'b');
+});
+
+test('a new room opens with a randomly picked model, then rotates; /new picks again', async () => {
+  const picks = [0.99, 0.4];
+  const { engine, opener } = starterRoom(['a', 'b', 'c'], { random: () => picks.shift()! });
+  assert.equal(await opener('one'), 'c');
+  assert.equal(await opener('two'), 'a');
+  assert.equal(await opener('three'), 'b');
+  await engine.submit('/new');
+  assert.equal(await opener('one'), 'b');
+  assert.equal(picks.length, 0, 'one pick per room');
+});
+
+test('the random opener is picked only among models that are on', async () => {
+  for (const [value, expected] of [[0, 'b'], [0.49, 'b'], [0.5, 'c'], [0.99, 'c']] as const) {
+    const { opener } = starterRoom(['a', 'b', 'c'], { random: () => value, enabled: { a: false } });
+    assert.equal(await opener('one'), expected);
+  }
 });

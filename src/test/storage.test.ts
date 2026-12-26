@@ -58,6 +58,7 @@ test('engine logs the room to the session jsonl and /new opens a new session fil
     ]);
     const b = new FakeConnector('b', [reply('old b\n[AGREE]'), reply('new b\n[AGREE]')]);
     const engine = new DiscussionEngine({
+      random: () => 0,
       config: {
         turnLimit: 6,
         models: [modelConfig('a'), modelConfig('b')],
@@ -109,6 +110,7 @@ test('storage failures do not crash the room', async () => {
     },
   };
   const engine = new DiscussionEngine({
+    random: () => 0,
     config: { turnLimit: 2, models: [modelConfig('a')] },
     cwd: '/tmp',
     connectors: new Map([['a', new FakeConnector('a', [reply('x')])]]),

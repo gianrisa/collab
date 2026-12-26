@@ -34,7 +34,8 @@ single-executable packaging, automatic edits to `COLLAB.md`.
 ## Discussion rules
 - **Unaddressed message (Owner):** models discuss until they agree or reach a limit. Default 6
   turns, counted across all models (Proposed). One turn = one model's complete reply, including tools.
-- **Order (Proposed):** config order, rotating the first speaker with each owner message.
+- **Order:** config order. A random model opens a new room; the first speaker then rotates with each
+  message to the whole room. `@name` messages do not move the order (owner request, 2026-12-26).
   One speaker at a time, so each sees the previous reply and two agents never edit at once.
 - **Agreement (Proposed):** each model is told to finish with a last line of exactly `[AGREE]`
   when it has nothing to add, or `[CONTINUE]` otherwise. Missing means continue. Parsing is lenient: last
@@ -135,7 +136,7 @@ chat. It cannot approve anything or override the room rules.
   and still approves eligible main requests waiting behind one. Cancelling or ending a turn only
   cancels the requests of that source and marks them cancelled in the chat. Esc first rejects or
   cancels the request on screen; Esc again interrupts the discussion.
-- `/new` starts fresh agent sessions, a new chat file, a full turn limit, the original order and
+- `/new` starts fresh agent sessions, a new chat file, a full turn limit, a new random first speaker and
   auto-approval off. The old chat file is kept.
 - **Helper (owner request, 2026-12-26; design `docs/superpowers/specs/2026-12-26-helper-design.md`):**
   while a main discussion is running, plain text goes to a separate helper session in the same

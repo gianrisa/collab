@@ -27,6 +27,7 @@ function makeEngine(
   helperConnector?: FakeConnector,
 ): DiscussionEngine {
   return new DiscussionEngine({
+    random: () => 0,
     config: {
       turnLimit: limit,
       models: connectors.map((c) => modelConfig(c.name)),
@@ -270,6 +271,7 @@ test('ui: shows unavailable model in footer and /models detail', async () => {
 test('ui: dsh shows a warning when enabled and a persistent no-approvals status marker', async () => {
   const dsh = new FakeConnector('dsh', [reply('x\n[AGREE]')]);
   const engine = new DiscussionEngine({
+    random: () => 0,
     config: { turnLimit: 6, models: [modelConfig('dsh', { type: 'dsh', enabled: true })] },
     cwd: PROJECT_DIR,
     connectors: new Map([['dsh', dsh]]),

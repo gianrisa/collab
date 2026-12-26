@@ -158,6 +158,8 @@ export interface EngineOptions {
   storeFactory?: (sessionId: string) => EntryStore;
   sessionId?: string;
   clock?: () => number;
+  /** Picks which model opens a new room: a number from 0 up to, not including, 1. */
+  random?: () => number;
   /** How long a request must be on screen before typing can bind to it (default 500 ms). */
   requestDisplayDelayMs?: number;
   onQuit?: () => void;
@@ -207,7 +209,11 @@ export class DiscussionEngine {
   private requestKinds = new Map<string, 'approval' | 'question'>();
   private turnStartedAt: number | null = null;
   private interruptRequested = false;
-  private ownerMessageCount = 0;
+  /** Messages to the whole room so far; @name messages do not count. */
+  private roomMessageCount = 0;
+  /** Random position of the model that opens this room; set by its first message. */
+  private firstOpener: number | null = null;
+  private readonly random: () => number;
   private generation = 0;
   private turnToken = 0;
   private turnAssistantIds: string[] = [];
@@ -218,6 +224,7 @@ export class DiscussionEngine {
   constructor(options: EngineOptions) {
     this.cwd = options.cwd;
     this.clock = options.clock ?? (() => Date.now());
+    this.random = options.random ?? Math.random;
     this.requestDisplayDelayMs = Math.max(0, options.requestDisplayDelayMs ?? 500);
     this.onQuit = options.onQuit;
     const sessionId = options.sessionId ?? makeSessionId();
@@ -772,7 +779,8 @@ export class DiscussionEngine {
     this.autoMode = 'off';
     this.autoApprovalInFlight = false;
     this.turnStartedAt = null;
-    this.ownerMessageCount = 0;
+    this.roomMessageCount = 0;
+    this.firstOpener = null;
     this.baseLimit = this.configuredLimit;
     this.lastTurn = 0;
     this.lastLimit = this.baseLimit;
@@ -870,7 +878,6 @@ export class DiscussionEngine {
   }
 
   private startDiscussionState(text: string): boolean {
-    this.ownerMessageCount += 1;
     this.lastTurn = 0;
     this.lastLimit = this.baseLimit;
     this.addEntry<UserEntry>({ kind: 'user', text });
@@ -886,7 +893,9 @@ export class DiscussionEngine {
         this.addError('No models are enabled and available. Use /on <name>.');
         return false;
       }
-      const offset = (this.ownerMessageCount - 1) % enabled.length;
+      this.firstOpener ??= Math.floor(this.random() * enabled.length);
+      const offset = (this.firstOpener + this.roomMessageCount) % enabled.length;
+      this.roomMessageCount += 1;
       const rotated = [...enabled.slice(offset), ...enabled.slice(0, offset)];
       this.currentDiscussion = {
         mode: 'discussion',

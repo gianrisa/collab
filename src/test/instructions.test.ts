@@ -21,6 +21,7 @@ function withDir(fn: (dir: string) => Promise<void> | void) {
 
 function makeEngine(cwd: string, connectors: FakeConnector[]): DiscussionEngine {
   return new DiscussionEngine({
+    random: () => 0,
     config: { turnLimit: 6, models: connectors.map((c) => modelConfig(c.name)) },
     cwd,
     connectors: new Map(connectors.map((c) => [c.name, c])),
