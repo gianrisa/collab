@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createConnector } from './connectors/index.js';
+import { autoEditsBlockedReason, isSafeProjectEdit } from './auto-edits.js';
 import { MemoryStorage, Storage, type EntryStore } from './storage.js';
 import { loadProjectInstructions, type ProjectInstructions } from './instructions.js';
 import { buildIntroduction } from './prompt.js';
@@ -8,6 +9,7 @@ import type {
   AnswerEntry,
   ApprovalEntry,
   AssistantEntry,
+  AutoMode,
   ChatEntry,
   Config,
   Connector,
@@ -67,6 +69,7 @@ interface ApprovalItem {
   model: string;
   summary: string;
   entryId: string;
+  editPath?: string;
 }
 
 interface QuestionItem {
@@ -87,7 +90,8 @@ const HELP_TEXT = [
   '  /off <name>      disable a model',
   '  /limit <n>       set the turn limit',
   '  /continue        grant another turn limit after "limit reached"',
-  '  /auto on|off     approve tool requests automatically (off by default)',
+  '  /auto edits      approve file edits inside this project; still ask for the rest',
+  '  /auto on|off     approve every tool request automatically (off by default)',
   '  /new             start a fresh room and fresh agent sessions',
   '  /quit            quit (stops started agents)',
   '',
@@ -150,7 +154,7 @@ export class DiscussionEngine {
   private turnToken = 0;
   private turnAssistantIds: string[] = [];
   private instructions: ProjectInstructions | null = null;
-  private autoApprove = false;
+  private autoMode: AutoMode = 'off';
   private autoApprovalInFlight = false;
 
   constructor(options: EngineOptions) {
@@ -214,7 +218,7 @@ export class DiscussionEngine {
       pendingApproval: this.pendingApproval(),
       pendingQuestion: this.pendingQuestion(),
       queued: [...this.queued],
-      autoApprove: this.autoApprove,
+      autoMode: this.autoMode,
       busy: this.activeLoopPromise !== null,
       active: this.activeLoopPromise !== null,
       turnStartedAt: this.turnStartedAt,
@@ -527,7 +531,7 @@ export class DiscussionEngine {
   }
 
   private async commandNew(): Promise<void> {
-    const wasAutoApprove = this.autoApprove;
+    const wasAuto = this.autoMode !== 'off';
     this.generation++;
     this.turnToken++;
     this.interruptRequested = false;
@@ -537,7 +541,7 @@ export class DiscussionEngine {
     this.queued = [];
     this.approvalQueue = [];
     this.questionQueue = [];
-    this.autoApprove = false;
+    this.autoMode = 'off';
     this.autoApprovalInFlight = false;
     this.turnStartedAt = null;
     this.ownerMessageCount = 0;
@@ -565,7 +569,7 @@ export class DiscussionEngine {
     if (this.storeFactory) this.store = this.storeFactory(this.sessionId);
     else if (this.store instanceof Storage) this.store = new Storage(this.sessionId, this.store.dir);
     this.addInfo('New room started.');
-    if (wasAutoApprove) this.addInfo('Auto-approval is off; use /auto on to enable it.');
+    if (wasAuto) this.addInfo('Auto-approval is off; use /auto edits or /auto on to enable it.');
     this.loadInstructions();
     this.addDshWarnings();
     this.emitChange();
@@ -574,37 +578,48 @@ export class DiscussionEngine {
   // ── starting/stopping discussions ──
 
   private async commandAuto(arg: string): Promise<void> {
+    const usage = 'Usage: /auto on, /auto edits or /auto off.';
     const value = arg.toLowerCase();
     if (!value) {
+      const now =
+        this.autoMode === 'edits' ? 'on for file edits in this project only' : this.autoMode;
+      this.addInfo(`Auto-approval is ${now}. ${usage}`);
+      return;
+    }
+    if (value !== 'on' && value !== 'edits' && value !== 'off') {
+      this.addInfo(usage);
+      return;
+    }
+    if (value === this.autoMode) {
       this.addInfo(
-        `Auto-approval is ${this.autoApprove ? 'on' : 'off'}. Usage: /auto on or /auto off.`,
+        value === 'edits'
+          ? 'Auto-approval is already on for file edits.'
+          : `Auto-approval is already ${value}.`,
       );
       return;
     }
-    if (value === 'on') {
-      if (this.autoApprove) {
-        this.addInfo('Auto-approval is already on.');
+    if (value === 'edits') {
+      const blocked = autoEditsBlockedReason(this.cwd);
+      if (blocked) {
+        const still = this.autoMode === 'on' ? 'on for everything' : 'off';
+        this.addInfo(`/auto edits is not available here: ${blocked}. Auto-approval is still ${still}.`);
         return;
       }
-      this.autoApprove = true;
+    }
+    this.autoMode = value;
+    if (value === 'on') {
       this.addInfo(
         'Auto-approval is ON: tool requests will be approved automatically, without asking. Type /auto off to stop.',
       );
-      this.emitChange();
-      this.maybeAutoApprove();
-      return;
-    }
-    if (value === 'off') {
-      if (!this.autoApprove) {
-        this.addInfo('Auto-approval is already off.');
-        return;
-      }
-      this.autoApprove = false;
+    } else if (value === 'edits') {
+      this.addInfo(
+        'Auto-approval is on for file edits inside this project. Commands, files outside it, and .git or tool settings still ask. Type /auto off to stop.',
+      );
+    } else {
       this.addInfo('Auto-approval is off: tool requests wait for y or n, then Enter.');
-      this.emitChange();
-      return;
     }
-    this.addInfo('Usage: /auto on or /auto off');
+    this.emitChange();
+    this.maybeAutoApprove();
   }
 
   private async startFromOwnerText(text: string): Promise<void> {
@@ -973,9 +988,11 @@ export class DiscussionEngine {
           model: model.name,
           summary: ev.summary,
           entryId: entry.id,
+          editPath: ev.editPath,
         });
-        this.emitChange();
+        // Before emitting, so an auto-approved request never shows a prompt.
         this.maybeAutoApprove();
+        this.emitChange();
         return;
       }
       case 'question': {
@@ -1123,14 +1140,22 @@ export class DiscussionEngine {
         this.addError(errorMessage(err), item.model);
       }
     }
+    // The next queued request may be one /auto can approve.
+    this.maybeAutoApprove();
     this.emitChange();
   }
 
-  /** Approve queued tool requests automatically while /auto is on. */
+  /** Approve the first queued tool request if the /auto mode allows it. */
   private maybeAutoApprove(): void {
-    if (!this.autoApprove || this.autoApprovalInFlight) return;
+    if (this.autoMode === 'off' || this.autoApprovalInFlight) return;
     const item = this.approvalQueue[0];
     if (!item) return;
+    if (
+      this.autoMode === 'edits' &&
+      (item.editPath === undefined || !isSafeProjectEdit(this.cwd, item.editPath))
+    ) {
+      return;
+    }
     const entry = this.findApprovalEntry(item.entryId);
     if (entry) entry.auto = true;
     this.autoApprovalInFlight = true;

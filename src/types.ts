@@ -125,7 +125,13 @@ export type AgentEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'tool'; summary: string }
   | { type: 'tool_error'; text: string }
-  | { type: 'approval'; approvalId: string; summary: string }
+  | {
+      type: 'approval';
+      approvalId: string;
+      summary: string;
+      /** The file this request edits; set only for known file-editing tools. */
+      editPath?: string;
+    }
   | { type: 'question'; questionId: string; questions: Question[] }
   | { type: 'question_cancelled'; questionId: string };
 
@@ -160,6 +166,8 @@ export interface ModelState {
   detail?: string;
 }
 
+export type AutoMode = 'off' | 'edits' | 'on';
+
 export interface PendingApproval {
   id: string;
   model: string;
@@ -187,8 +195,8 @@ export interface RoomState {
   pendingApproval: PendingApproval | null;
   pendingQuestion: PendingQuestion | null;
   queued: string[];
-  /** True while /auto on approves tool requests without asking. */
-  autoApprove: boolean;
+  /** What /auto approves without asking: nothing, project file edits, or everything. */
+  autoMode: AutoMode;
   busy: boolean;
   active: boolean;
   turnStartedAt: number | null;

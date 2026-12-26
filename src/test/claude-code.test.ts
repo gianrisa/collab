@@ -160,6 +160,7 @@ test('claude-code: can_use_tool approval allow sends updatedInput and continues 
     assert.equal(tool.summary, 'run: cargo test');
     const approval = events.find((e) => e.type === 'approval') as any;
     assert.equal(approval.summary, 'run: cargo test');
+    assert.equal(approval.editPath, undefined);
     await connector.answerApproval('req-1', true);
     const outcome = await pending;
     assert.equal(outcome.reason, 'completed');
@@ -185,6 +186,20 @@ test('claude-code: can_use_tool approval allow sends updatedInput and continues 
       'ran tests\n[AGREE]',
     );
     assert.ok(!events.some((e) => e.type === 'tool_error'));
+  });
+});
+
+test('claude-code: an Edit approval carries the path of the file it changes', async () => {
+  await withScenario('edit-approval', async ({ events }) => {
+    const connector = new ClaudeCodeConnector(config(), '/tmp');
+    await connector.start();
+    const pending = connector.sendTurn(req('edit'), (ev) => events.push(ev));
+    await waitFor(() => events.some((e) => e.type === 'approval'));
+    const approval = events.find((e) => e.type === 'approval') as any;
+    assert.equal(approval.editPath, '/project/a.ts');
+    await connector.answerApproval('req-edit', true);
+    assert.equal((await pending).reason, 'completed');
+    await connector.stop();
   });
 });
 

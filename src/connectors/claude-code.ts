@@ -11,6 +11,7 @@ import type {
   TurnOutcome,
   TurnRequest,
 } from '../types.js';
+import { editTargetPath } from '../auto-edits.js';
 import { errorMessage, oneLine, summarizeApproval, summarizeTool } from '../util.js';
 
 interface PendingApproval {
@@ -413,6 +414,8 @@ export class ClaudeCodeConnector implements Connector {
       type: 'approval',
       approvalId: requestId,
       summary: summarizeApproval(toolName, input),
+      // tool_name only: display_name is a label, not proof of which tool runs.
+      editPath: editTargetPath(String(req.tool_name ?? ''), input),
     });
   }
 

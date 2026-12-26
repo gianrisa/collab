@@ -50,7 +50,11 @@ npm test            # build, then run the test suite against scripted fake model
   Claude settings, run without a prompt. The approval panel shows the full command or edit
   preview; when a request is taller than the screen, it scrolls inside the panel and the
   `y`/`n` prompt stays pinned, with a line count telling you how much is hidden. If you don't
-  want to answer every request, `/auto on` approves tool requests automatically (off by
+  want to answer every request, `/auto edits` approves file edits inside the project folder and
+  still asks for everything else: commands, files outside the folder (including through
+  symlinks), and `.git`, `.github` or tool settings such as `.claude` and `.vscode`. It checks where an
+  edit goes, not what it says, so review the changes before you run the code. It is not
+  available in your home folder. `/auto on` approves tool requests automatically (off by
   default); the chat shows a warning and marks each action `(auto-approved)`, the status bar
   shows `AUTO-APPROVE ON`, and `/auto off` restores manual approval. Auto-approval never
   answers agent questions, and `/new` turns it off. `dsh` never asks. Text you type while a
@@ -67,7 +71,7 @@ npm test            # build, then run the test suite against scripted fake model
 ### Commands
 
 `/help`, `/models` (status), `/on <name>`, `/off <name>`, `/limit <n>`, `/continue`,
-`/auto on|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
+`/auto on|edits|off`, `/new`, `/quit`. Ctrl+C twice quits and stops the agents collab started.
 
 ## Models
 
